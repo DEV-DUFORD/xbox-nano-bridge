@@ -98,7 +98,8 @@ Both cases print **100% support-free** (`0.4 mm` nozzle, `0.2 mm` layer height, 
 - **Features:** Fits a completely unmodified `nice!nano v2.0` (`1.3 mm` standoffs + 4 integral top-lid clamping posts), tailored `10.0 × 4.2 mm` USB-C cutout, chamfered top viewport for the onboard blue status LED, and rear pry notch.
 
 <p align="center">
-  <img src="enclosure/slim/slim_enclosure_preview.png" alt="Ultra-slim screenless enclosure preview" width="85%" />
+  <img src="docs/images/slim.jpg" alt="Printed ultra-slim screenless Xbox Nano Bridge next to Xbox Nano Controller" width="49%" />
+  <img src="enclosure/slim/slim_enclosure_preview.png" alt="Ultra-slim screenless enclosure CAD preview" width="49%" />
 </p>
 
 ---
