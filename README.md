@@ -50,7 +50,7 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 
 ### Pairing Multiple or Reset Controllers
 - Stores up to **4 bonded controllers** (`CONFIG_BT_MAX_PAIRED=4`) and overwrites the oldest slot automatically. Whenever no controller is connected, the bridge accepts either a bonded controller or any new Xbox Nano Controller in pairing mode.
-- If a previously bonded controller is reset or paired elsewhere, the bridge detects the stale bond (`PIN_OR_KEY_MISSING`), clears it automatically, and re-pairs cleanly.
+- **Switching between multiple hosts/dongles or after resetting a controller:** Hold **Pair** on the Xbox Nano Controller—the bridge detects Pairing Mode (`BT_UUID_HIDS`), clears any stale bond automatically, and pairs fresh in under a second (and runs a passive check to drop inactive-host connections cleanly).
 - **Manual bond clear:** Short **`022` (`D4`) → `GND`** for **3 seconds** (or run `bridge clear` in a `debug` build).
 
 ### Onboard Blue LED Patterns (No Screen Needed)
@@ -110,6 +110,7 @@ Connect to the USB CDC ACM serial port (`screen /dev/cu.usbmodem* 115200` on mac
 - `bridge status` — BLE state, peer address/RSSI, battery %, USB XInput state, and live sticks/triggers/buttons.
 - `bridge scan` — disconnect and restart BLE scanning.
 - `bridge clear` — clear all saved BLE bonds and re-pair.
+- `bridge probe` — trigger an on-demand GATT read of HID Report `0x01`.
 - `bridge test` — send a 250 ms synthetic Xbox 360 **A** button press to verify USB XInput on the host.
 - `bridge bootloader` — reboot straight into the `NICENANO` UF2 bootloader without tapping `RST`.
 

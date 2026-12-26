@@ -93,6 +93,19 @@ static int cmd_test_pulse(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_probe(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	int err = ble_central_probe_report();
+	if (err) {
+		shell_warn(sh, "Probe failed (%d)", err);
+		return err;
+	}
+	shell_print(sh, "Requested HID Report 0x01 read (check log)...");
+	return 0;
+}
+
 static int cmd_bootloader(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -109,6 +122,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_bridge,
 	SHELL_CMD(status,     NULL, "Show BLE, USB XInput, battery, and live input state", cmd_status),
 	SHELL_CMD(scan,       NULL, "Disconnect and restart BLE scan", cmd_scan),
 	SHELL_CMD(clear,      NULL, "Clear all saved BLE bonds and re-pair", cmd_clear),
+	SHELL_CMD(probe,      NULL, "Read HID Report 0x01 on demand and dump hex", cmd_probe),
 	SHELL_CMD(test,       NULL, "Send a 250ms synthetic XInput A-button pulse to host", cmd_test_pulse),
 	SHELL_CMD(bootloader, NULL, "Reboot into UF2 bootloader (NICENANO drive)", cmd_bootloader),
 	SHELL_SUBCMD_SET_END
