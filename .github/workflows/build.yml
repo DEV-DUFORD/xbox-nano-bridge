@@ -1,0 +1,126 @@
+name: Build Firmware & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ZEPHYR_SDK_VERSION: "1.0.1"
+  NCS_VERSION: "v3.4.2"
+
+jobs:
+  build:
+    name: Build all 4 nice!nano v2.0 UF2 variants
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host unit tests (nano_hid parser)
+        run: |
+          cc -Wall -Wextra -Werror -Isrc src/nano_hid.c tests/test_nano_hid.c -o /tmp/test_nano_hid
+          /tmp/test_nano_hid
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install west and ninja
+        run: |
+          python -m pip install --upgrade pip
+          pip install west ninja
+
+      - name: Cache Zephyr SDK ${{ env.ZEPHYR_SDK_VERSION }}
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: toolchain/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-linux-${{ env.ZEPHYR_SDK_VERSION }}-arm
+
+      - name: Download Zephyr SDK ${{ env.ZEPHYR_SDK_VERSION }} (minimal + arm + hosttools)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p toolchain
+          cd toolchain
+          curl -sSL -o minimal.tar.xz "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          tar -xf minimal.tar.xz && rm minimal.tar.xz
+          cd "zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          curl -sSL -o arm.tar.xz "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}/toolchain_gnu_linux-x86_64_arm-zephyr-eabi.tar.xz"
+          mkdir -p gnu && tar -xf arm.tar.xz -C gnu && rm arm.tar.xz
+          curl -sSL -o hosttools.tar.xz "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}/hosttools_linux-x86_64.tar.xz"
+          tar -xf hosttools.tar.xz && rm hosttools.tar.xz
+
+      - name: Cache lean NCS ${{ env.NCS_VERSION }} workspace
+        id: cache-ncs
+        uses: actions/cache@v4
+        with:
+          path: sdk
+          key: ncs-${{ env.NCS_VERSION }}-${{ hashFiles('west.yml') }}
+
+      - name: Initialize lean NCS ${{ env.NCS_VERSION }} workspace
+        if: steps.cache-ncs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p sdk/manifest
+          cp west.yml sdk/manifest/west.yml
+          cd sdk
+          west init -l manifest
+          west update -o=--depth=1 -n -f smart
+
+      - name: Install Zephyr Python requirements
+        run: |
+          pip install -r sdk/zephyr/scripts/requirements-base.txt
+
+      - name: Build all 4 UF2 variants
+        run: |
+          ./build.sh release debug niceview niceview_debug
+
+      - name: Verify UF2 headers and nice!nano v2.0 flash bounds
+        run: |
+          python3 - << 'EOF'
+          import glob, struct, os
+
+          files = sorted(glob.glob("artifacts/*.uf2"))
+          assert len(files) == 4, f"Expected 4 UF2 files, found {files}"
+          for path in files:
+              with open(path, "rb") as f:
+                  data = f.read()
+              blocks = len(data) // 512
+              magic0, magic1, flags, first_addr, payload_sz, blk_no, num_blks, family_id = struct.unpack_from("<IIIIIIII", data, 0)
+              _, _, _, last_addr, last_sz, _, _, _ = struct.unpack_from("<IIIIIIII", data, (blocks - 1) * 512)
+              end_addr = last_addr + last_sz
+              assert magic0 == 0x0A324655 and magic1 == 0x9E5D5157, f"Bad UF2 magic in {path}"
+              assert family_id == 0xADA52840, f"Unexpected family_id 0x{family_id:08X}"
+              assert first_addr == 0x00026000, f"Unexpected start addr 0x{first_addr:08X}"
+              assert end_addr <= 0x000EC000, f"Image overflows code_partition: 0x{end_addr:08X}"
+              print(f"OK {os.path.basename(path):38s} size={len(data):7d}B  addr=0x{first_addr:06X}..0x{end_addr:06X}")
+          EOF
+
+      - name: Upload firmware UF2 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xbox-nano-bridge-uf2
+          path: artifacts/*.uf2
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/xbox_nano_bridge_release.uf2
+            artifacts/xbox_nano_bridge_debug.uf2
+            artifacts/xbox_nano_bridge_niceview.uf2
+            artifacts/xbox_nano_bridge_niceview_debug.uf2
+            enclosure/xbox_nano_bridge_bottom.stl
+            enclosure/xbox_nano_bridge_top.stl
+            enclosure/slim/xbox_nano_bridge_slim_bottom.stl
+            enclosure/slim/xbox_nano_bridge_slim_top.stl

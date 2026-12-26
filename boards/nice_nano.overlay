@@ -1,0 +1,18 @@
+/ {
+    buttons {
+        compatible = "gpio-keys";
+        /* D4 (P0.22) does not conflict with nice!view pins (D1/D2/D3).
+         * Short D4 to GND (or attach an optional tactile button) for 3s to
+         * clear BLE bonds and re-enter pairing mode.
+         */
+        pair_btn: pair_btn {
+            gpios = <&pro_micro 4 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+            label = "Pair / Clear Bonds (D4)";
+        };
+    };
+
+    aliases {
+        led0 = &blue_led;
+        sw0 = &pair_btn;
+    };
+};

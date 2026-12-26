@@ -1,0 +1,60 @@
+/*
+ * Optional nice!view (Sharp LS011B7DH03 160x68 3-wire SPI display) overlay.
+ *
+ * Wiring on nice!nano v2.0:
+ *   VCC  -> 3.3V (VCC)
+ *   GND  -> GND
+ *   CS   -> D1 (P0.06, active high)
+ *   MOSI -> D2 (P0.17)
+ *   SCK  -> D3 (P0.20)
+ */
+
+/ {
+    chosen {
+        zephyr,display = &nice_view;
+    };
+};
+
+&i2c0 {
+    status = "disabled";
+};
+
+&uart0 {
+    status = "disabled";
+};
+
+&pinctrl {
+    spi0_nice_view_default: spi0_nice_view_default {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK, 0, 20)>,
+                    <NRF_PSEL(SPIM_MOSI, 0, 17)>;
+        };
+    };
+
+    spi0_nice_view_sleep: spi0_nice_view_sleep {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK, 0, 20)>,
+                    <NRF_PSEL(SPIM_MOSI, 0, 17)>;
+            low-power-enable;
+        };
+    };
+};
+
+&spi0 {
+    status = "okay";
+    compatible = "nordic,nrf-spim";
+    pinctrl-0 = <&spi0_nice_view_default>;
+    pinctrl-1 = <&spi0_nice_view_sleep>;
+    pinctrl-names = "default", "sleep";
+    cs-gpios = <&pro_micro 1 GPIO_ACTIVE_HIGH>;
+
+    nice_view: ls0xx@0 {
+        compatible = "sharp,ls0xx";
+        reg = <0>;
+        spi-max-frequency = <1000000>;
+        width = <160>;
+        height = <68>;
+        serial-vcom-inversion;
+        serial-vcom-interval = <33>;
+    };
+};

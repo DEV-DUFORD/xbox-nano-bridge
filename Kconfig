@@ -1,0 +1,35 @@
+mainmenu "Xbox Nano BLE-to-XInput Bridge"
+
+config BRIDGE_DISPLAY
+	bool "Enable optional nice!view 160x68 Sharp Memory LCD UI"
+	default n
+	select DISPLAY
+	help
+	  Renders live connection state, battery level, RSSI, and controller
+	  input status to a nice!view attached to D1(CS)/D2(MOSI)/D3(SCK).
+
+config BRIDGE_DISPLAY_ROTATE_180
+	bool "Rotate nice!view display output 180 degrees"
+	depends on BRIDGE_DISPLAY
+	default n
+	help
+	  Flips the 160x68 nice!view framebuffer 180 degrees so the USB-C port
+	  can sit on the preferred side.
+
+config BRIDGE_USB_DEBUG_CONSOLE
+	bool "Expose a USB CDC ACM debug serial console alongside XInput"
+	default n
+	help
+	  Adds a USB serial console + interactive shell (`bridge` commands)
+	  alongside the Xbox 360 XInput interface. Keep disabled for maximum
+	  compatibility with strict/older USB hosts.
+
+config BRIDGE_ACCEPT_ANY_HID_GAMEPAD
+	bool "Accept any BLE HID gamepad during pairing (not only 045E:0B4F)"
+	default n
+	help
+	  When disabled (default), auto-pairing prefers Microsoft Xbox Nano
+	  controllers (VID 0x045E, PID 0x0B4F or device name containing "Xbox").
+	  Enable to experiment with other BLE HID controllers.
+
+source "Kconfig.zephyr"
