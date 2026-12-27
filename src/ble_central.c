@@ -1615,7 +1615,8 @@ void ble_central_start_scan(void)
 		if (active_slot_count() == 0U) {
 			bool wait_bonded = get_bond_count() > 0 &&
 					   k_uptime_get() >= g_retry_after_ms;
-			bridge_state_set_event(wait_bonded ? "Wait bonded/pair" : "Hold Pair on pad");
+			bridge_state_set_scanning(wait_bonded ? "Wait bonded/pair"
+							      : "Hold Pair on pad");
 		}
 	} else if (err == -EALREADY) {
 		g_scanning = true;

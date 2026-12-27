@@ -111,6 +111,16 @@ void bridge_state_set_event(const char *event)
 	k_mutex_unlock(&state_lock);
 }
 
+void bridge_state_set_scanning(const char *event)
+{
+	k_mutex_lock(&state_lock, K_FOREVER);
+	if (event != NULL) {
+		copy_str(g_state.last_event, sizeof(g_state.last_event), event);
+	}
+	recompute_aggregate_locked();
+	k_mutex_unlock(&state_lock);
+}
+
 void bridge_state_set_toast(const char *msg, uint32_t duration_ms)
 {
 	k_mutex_lock(&state_lock, K_FOREVER);

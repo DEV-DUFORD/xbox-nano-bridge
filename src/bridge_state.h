@@ -65,6 +65,7 @@ void bridge_state_set_usb_mode(enum bridge_usb_mode mode);
 void bridge_state_set_usb_ready(bool ready);
 void bridge_state_set_paired_exists(bool exists);
 void bridge_state_set_event(const char *event);
+void bridge_state_set_scanning(const char *event);
 void bridge_state_set_toast(const char *msg, uint32_t duration_ms);
 
 void bridge_state_port_set_ble(uint8_t port, enum bridge_ble_status st, const char *event);
