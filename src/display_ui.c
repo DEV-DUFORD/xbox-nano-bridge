@@ -131,6 +131,9 @@ static void glyph_5x7(char c, uint8_t cols[5])
 	case '%': { uint8_t g[5] = {0x23, 0x13, 0x08, 0x64, 0x62}; memcpy(cols, g, 5); break; }
 	case '!': { uint8_t g[5] = {0x00, 0x00, 0x5F, 0x00, 0x00}; memcpy(cols, g, 5); break; }
 	case '>': { uint8_t g[5] = {0x00, 0x41, 0x22, 0x14, 0x08}; memcpy(cols, g, 5); break; }
+	case '<': { uint8_t g[5] = {0x08, 0x14, 0x22, 0x41, 0x00}; memcpy(cols, g, 5); break; }
+	case '+': { uint8_t g[5] = {0x08, 0x08, 0x3E, 0x08, 0x08}; memcpy(cols, g, 5); break; }
+	case '*': { uint8_t g[5] = {0x14, 0x08, 0x3E, 0x08, 0x14}; memcpy(cols, g, 5); break; }
 	case '=': { uint8_t g[5] = {0x14, 0x14, 0x14, 0x14, 0x14}; memcpy(cols, g, 5); break; }
 	case '(': { uint8_t g[5] = {0x00, 0x1C, 0x22, 0x41, 0x00}; memcpy(cols, g, 5); break; }
 	case ')': { uint8_t g[5] = {0x00, 0x41, 0x22, 0x1C, 0x00}; memcpy(cols, g, 5); break; }
@@ -199,6 +202,28 @@ static void draw_trigger_bar(int x, int y, int w, int h, uint8_t val)
 	}
 }
 
+static const char *short_tag_for_pid(uint16_t pid)
+{
+	switch (pid) {
+	case XBOX_NANO_PID_BLE:
+		return "NANO";
+	case XBOX_SERIES_PID_BLE:
+		return "XBSX";
+	case XBOX_ONES_PID_BLE:
+	case XBOX_ONES_PID_BLE_OLD:
+	case XBOX_ONES_PID_BLE_NEW:
+		return "XB1S";
+	case XBOX_ELITE2_PID_BLE:
+	case XBOX_ELITE2_PID_BLE_NEW:
+		return "ELIT";
+	case XBOX_ADAPTIVE_PID_BLE:
+	case XBOX_ADAPTIVE_PID_BLE_NEW:
+		return "ADPT";
+	default:
+		return "XBOX";
+	}
+}
+
 static const char *header_for_pid(uint16_t pid, enum bridge_ble_status ble_st)
 {
 	if (ble_st != BRIDGE_BLE_CONNECTED) {
@@ -224,34 +249,138 @@ static const char *header_for_pid(uint16_t pid, enum bridge_ble_status ble_st)
 	}
 }
 
-static void render_status(const struct bridge_status *st)
+static void draw_dpad_arrow(int x, int y, uint8_t dir_idx, bool ink)
+{
+	/* 5x7 bitmaps (bit 4 = leftmost col 0, bit 0 = rightmost col 4):
+	 * 0 = Up (P1), 1 = Right (P2), 2 = Down (P3), 3 = Left (P4)
+	 */
+	static const uint8_t arrows[4][7] = {
+		{ 0x04, 0x0E, 0x1F, 0x04, 0x04, 0x04, 0x04 }, /* Up    */
+		{ 0x00, 0x04, 0x06, 0x1F, 0x06, 0x04, 0x00 }, /* Right */
+		{ 0x04, 0x04, 0x04, 0x04, 0x1F, 0x0E, 0x04 }, /* Down  */
+		{ 0x00, 0x04, 0x0C, 0x1F, 0x0C, 0x04, 0x00 }, /* Left  */
+	};
+	const uint8_t *rows = arrows[dir_idx & 3U];
+
+	for (int r = 0; r < 7; r++) {
+		uint8_t bits = rows[r];
+		for (int c = 0; c < 5; c++) {
+			if (bits & (1U << (4 - c))) {
+				fb_set_pixel(x + c, y + r, ink);
+			}
+		}
+	}
+}
+
+static void render_multi_port(const struct bridge_status *st)
 {
 	char line[32];
 
 	fb_clear(true);
 
+	/* Inverted header bar */
+	fb_fill_rect(0, 0, DISP_W, 11, true);
+	fb_draw_text(3, 2, "4P XBOX>360", false);
+	snprintf(line, sizeof(line), "%u/4 ON", (unsigned)st->connected_count);
+	fb_draw_text(118, 2, line, false);
+
+	/* 4 port rows: y = 13, 23, 33, 43 (each 9 px tall) */
+	for (uint8_t i = 0; i < BRIDGE_MAX_PORTS; i++) {
+		const struct bridge_port_status *p = &st->ports[i];
+		int y = 13 + (int)i * 10;
+		char ptag[4];
+		snprintf(ptag, sizeof(ptag), "P%u", (unsigned)(i + 1U));
+
+		bool connected = (p->ble_status == BRIDGE_BLE_CONNECTED);
+		draw_badge(2, y, ptag, connected);
+		/* Show the D-pad arrow mapped to this port (Up/Right/Down/Left) */
+		draw_dpad_arrow(19, y + 1, i, true);
+
+		if (connected) {
+			fb_draw_text(27, y + 1, short_tag_for_pid(p->pid), true);
+
+			if (p->battery_pct <= 100U) {
+				snprintf(line, sizeof(line), "%3u%%", (unsigned)p->battery_pct);
+			} else {
+				snprintf(line, sizeof(line), " --%%");
+			}
+			fb_draw_text(54, y + 1, line, true);
+
+			snprintf(line, sizeof(line), "%4d", (int)p->rssi);
+			fb_draw_text(81, y + 1, line, true);
+
+			/* Active input indicator (button or stick activity) */
+			bool active_btn = (p->input.buttons != 0U) ||
+					  (p->input.lt > 20U) || (p->input.rt > 20U);
+			if (active_btn) {
+				draw_badge(109, y, "IN", true);
+			} else {
+				snprintf(line, sizeof(line), "%4u",
+					 (unsigned)(p->input.report_cnt % 10000U));
+				fb_draw_text(109, y + 1, line, true);
+			}
+
+			/* Active port dot */
+			fb_fill_rect(149, y + 2, 5, 5, true);
+		} else if (p->active) {
+			fb_draw_text(27, y + 1, "CONNECTING...", true);
+		} else {
+			fb_draw_text(27, y + 1, "----  ---%", true);
+		}
+	}
+
+	/* Footer bar: show swap/mode toast for 2.5 s, else USB status + combo hint */
+	fb_hline(0, 55, DISP_W, true);
+	if (st->toast_msg[0] != '\0' && k_uptime_get() < st->toast_until_ms) {
+		fb_fill_rect(0, 56, DISP_W, 12, true);
+		fb_draw_text(4, 58, st->toast_msg, false);
+	} else {
+		if (st->usb_ready) {
+			snprintf(line, sizeof(line), "USB:%uP", (unsigned)st->connected_count);
+		} else {
+			snprintf(line, sizeof(line), "USB:WAIT");
+		}
+		fb_draw_text(3, 58, line, true);
+		fb_draw_text(58, 58, "BK+LB+RB+D:SWAP", true);
+	}
+}
+
+static void render_status(const struct bridge_status *st)
+{
+	char line[32];
+
+	/* Show 4-port overview whenever in 4P mode or 2+ controllers are active */
+	if (st->usb_mode == BRIDGE_USB_MODE_4P_RECEIVER || st->active_count >= 2U) {
+		render_multi_port(st);
+		return;
+	}
+
+	const struct bridge_port_status *p = &st->ports[st->primary_port];
+
+	fb_clear(true);
+
 	/* Inverted dark header bar (y = 0..10) */
 	fb_fill_rect(0, 0, DISP_W, 11, true);
-	fb_draw_text(3, 2, header_for_pid(st->pid, st->ble_status), false);
+	fb_draw_text(3, 2, header_for_pid(p->pid, st->ble_status), false);
 
-	if (st->battery_pct <= 100) {
-		snprintf(line, sizeof(line), "BAT:%3u%%", st->battery_pct);
+	if (p->battery_pct <= 100U) {
+		snprintf(line, sizeof(line), "BAT:%3u%%", p->battery_pct);
 	} else {
 		snprintf(line, sizeof(line), "BAT:--%%");
 	}
 	fb_draw_text(108, 2, line, false);
 
 	if (st->ble_status == BRIDGE_BLE_CONNECTED) {
-		uint8_t b0 = (uint8_t)(st->input.buttons & 0xFFU);
-		uint8_t b1 = (uint8_t)(st->input.buttons >> 8);
+		uint8_t b0 = (uint8_t)(p->input.buttons & 0xFFU);
+		uint8_t b1 = (uint8_t)(p->input.buttons >> 8);
 		bool l3 = (b0 & 0x40) != 0;
 		bool r3 = (b0 & 0x80) != 0;
 
 		/* Connected live input visualizer: sticks + triggers */
-		draw_stick(3, 15, 26, st->input.lx, st->input.ly, l3);
-		draw_stick(32, 15, 26, st->input.rx, st->input.ry, r3);
-		draw_trigger_bar(61, 15, 7, 26, st->input.lt);
-		draw_trigger_bar(70, 15, 7, 26, st->input.rt);
+		draw_stick(3, 15, 26, p->input.lx, p->input.ly, l3);
+		draw_stick(32, 15, 26, p->input.rx, p->input.ry, r3);
+		draw_trigger_bar(61, 15, 7, 26, p->input.lt);
+		draw_trigger_bar(70, 15, 7, 26, p->input.rt);
 
 		draw_badge(9, 43, "L3", l3);
 		draw_badge(38, 43, "R3", r3);
@@ -279,7 +408,7 @@ static void render_status(const struct bridge_status *st)
 		draw_badge(105, 39, "D", (b0 & 0x02) != 0);
 		draw_badge(115, 39, "L", (b0 & 0x04) != 0);
 		draw_badge(125, 39, "R", (b0 & 0x08) != 0);
-		snprintf(line, sizeof(line), "%3u", (unsigned)(st->input.report_cnt % 1000U));
+		snprintf(line, sizeof(line), "%3u", (unsigned)(p->input.report_cnt % 1000U));
 		fb_draw_text(138, 40, line, true);
 	} else {
 		/* Scanning / Connecting / Discovering status */
@@ -304,19 +433,26 @@ static void render_status(const struct bridge_status *st)
 
 	/* Footer bar */
 	fb_hline(0, 55, DISP_W, true);
-	snprintf(line, sizeof(line), "USB:%s", st->usb_ready ? "360 OK" : "WAIT");
-	fb_draw_text(4, 58, line, true);
-
-	if (st->xinput_led >= 0x06 && st->xinput_led <= 0x09) {
-		snprintf(line, sizeof(line), "P%u", (unsigned)(st->xinput_led - 0x05));
-		fb_draw_text(74, 58, line, true);
-	}
-
-	if (st->ble_status == BRIDGE_BLE_CONNECTED) {
-		snprintf(line, sizeof(line), "RSSI:%d", (int)st->rssi);
-		fb_draw_text(102, 58, line, true);
+	if (st->toast_msg[0] != '\0' && k_uptime_get() < st->toast_until_ms) {
+		fb_fill_rect(0, 56, DISP_W, 12, true);
+		fb_draw_text(4, 58, st->toast_msg, false);
 	} else {
-		fb_draw_text(98, 58, st->paired_exists ? "BOND:YES" : "BOND:NO", true);
+		const char *usb_lbl = st->usb_ready ? "360 OK"
+				    : (st->connected_count == 0U ? "IDLE" : "WAIT");
+		snprintf(line, sizeof(line), "USB:%s", usb_lbl);
+		fb_draw_text(4, 58, line, true);
+
+		if (p->xinput_led >= 0x06 && p->xinput_led <= 0x09) {
+			snprintf(line, sizeof(line), "P%u", (unsigned)(p->xinput_led - 0x05));
+			fb_draw_text(74, 58, line, true);
+		}
+
+		if (st->ble_status == BRIDGE_BLE_CONNECTED) {
+			snprintf(line, sizeof(line), "RSSI:%d", (int)p->rssi);
+			fb_draw_text(102, 58, line, true);
+		} else {
+			fb_draw_text(98, 58, st->paired_exists ? "BOND:YES" : "BOND:NO", true);
+		}
 	}
 }
 

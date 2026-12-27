@@ -2,8 +2,11 @@
 
 [![Build Firmware & Release](https://github.com/DEV-DUFORD/xbox-nano-bridge/actions/workflows/build.yml/badge.svg)](https://github.com/DEV-DUFORD/xbox-nano-bridge/actions/workflows/build.yml)
 
-Turn a **$20 `nice!nano v2.0`** (nRF52840)—and an optional **`nice!view`** display—into a compact, low-latency wireless USB-C dongle that makes Microsoft's **Xbox Nano Controller** (`045E:0B4F`)—as well as **Xbox Series X|S** (`045E:0B13`), **Xbox One S BLE**, **Xbox Elite Series 2 BLE**, and **Xbox Adaptive BLE** controllers—appear to any host as a **standard Wired Xbox 360 Controller (`045E:028E`, XInput)**.
+Turn a **$20 `nice!nano v2.0`** (nRF52840)—and an optional **`nice!view`** display—into a compact, low-latency **1-to-4 player wireless USB-C XInput dongle** built primarily to bring Microsoft's **Xbox Nano Controller** (`045E:0B4F`) to legacy hardware—while also supporting **Xbox Series X|S**, **Xbox One S BLE**, **Xbox Elite Series 2 BLE**, and **Xbox Adaptive BLE** controllers simultaneously as native **Wired Xbox 360 Controllers (`045E:028E`, XInput)**.
 
+<p align="center">
+  <img src="docs/images/multiport.jpg" alt="Xbox Nano Bridge running 4-player mode with Xbox One S, Xbox Nano, and Xbox Series X|S connected simultaneously" width="66%" />
+</p>
 <p align="center">
   <img src="docs/images/connected.jpg" alt="Xbox Nano Controller connected to Xbox Nano Bridge showing live input and battery" width="49%" />
   <img src="docs/images/scanning.jpg" alt="Xbox Nano Bridge scanning for paired controller" width="49%" />
@@ -12,12 +15,18 @@ Turn a **$20 `nice!nano v2.0`** (nRF52840)—and an optional **`nice!view`** dis
 ## Why?
 Unlike standard wired Xbox One / Series controllers (`045E:0B12`), Microsoft's 2026 **Xbox Nano Controller** exposes only a raw USB HID interface (`045E:0B4E`, no USB GIP) and a Bluetooth LE HID descriptor (`045E:0B4F`) with trigger/button quirks that older PCs, consoles, tablets, Linux/retro boxes, and USB adapters don't recognize.
 
-**Xbox Nano Bridge** solves that cleanly in hardware—and works with the rest of Microsoft's Xbox Bluetooth LE lineup too:
-- **Supported BLE Controllers:** Xbox Nano (`045E:0B4F`), Xbox Series X|S (`045E:0B13`), Xbox One S BLE (`045E:0B20` / `02FD` / `02E0`), Xbox Elite Series 2 BLE (`045E:0B22` / `0B05`), and Xbox Adaptive BLE (`045E:0B21` / `0B0C`) — with **XInput rumble forwarding** (`Report 0x03`) for controllers with vibration motors!
-- **Controller side:** Pairs wirelessly over Bluetooth LE (dedicated nRF52840 radio at `7.5–15 ms`, `latency = 0`).
-- **Host side:** Presents a genuine single-interface **Wired Xbox 360 Controller (`045E:028E`)** over USB-C—plug-and-play on Windows, macOS, iPadOS/iOS, Linux (`xpad`), SteamOS, Raspberry Pi, MiSTer, and older USB adapters.
+**Xbox Nano Bridge** solves that cleanly in hardware—and scales up to **4 simultaneous Xbox BLE controllers on a single dongle**:
+- **Supported BLE Controllers (`VID 0x045E`):**
+  - **Xbox Nano Controller (2026)** (`0x0B4F`) — *verified on hardware*
+  - **Xbox Series X|S Wireless** (`0x0B13`) — *verified on hardware, with rumble*
+  - **Xbox One S Wireless (BLE 3.x–5.x)** (`0x0B20` / `0x02FD` / `0x02E0`) — *verified on hardware, with rumble*
+  - **Xbox Elite Wireless Series 2 (BLE)** (`0x0B22` / `0x0B05`) — *with rumble*
+  - **Xbox Adaptive Controller (BLE)** (`0x0B21` / `0x0B0C`) — *with rumble*
+- **Up to 4 Simultaneous Controllers, Zero Ghost Ports:** Dynamically exposes **only** the USB XInput interfaces for currently connected controllers (`0` controllers = USB detached / zero ghost controllers; `1` controller = pure single-interface Wired Xbox 360 `045E:028E`; `2–4` controllers = composite `045E:028E` with `2–4 × FF/5D/01` interfaces).
+- **Universal Host Compatibility:** Works plug-and-play (including multi-controller!) on **Windows, macOS, iPadOS/iOS, Linux (`xpad`), SteamOS, Raspberry Pi, MiSTer**, and legacy USB adapters.
+- **Controller Side:** Dedicated nRF52840 Bluetooth LE radio (`7.5–15 ms`, `latency = 0`) with up to 8 saved controller bonds and XInput rumble forwarding (`Report 0x03`).
 - **Latency:** Only **`~2 ms` average added bridge overhead** (`< 0.05 ms` CPU translation + `~2 ms` avg USB 250 Hz poll wait).
-- **Zero-solder option:** Works straight out of the box on a bare `nice!nano v2.0` (with an ultra-slim 3D-printable case!), or solder 5 wires to add a **`nice!view`** live status/battery/input screen.
+- **Zero-Solder Option:** Works straight out of the box on a bare `nice!nano v2.0` (with an ultra-slim 3D-printable case!), or solder 5 wires to add a **`nice!view`** live status/battery/input & 4-port screen.
 
 ---
 
@@ -44,13 +53,26 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 3. A USB drive named **`NICENANO`** will mount.
 4. Drag and drop your chosen `.uf2` file onto **`NICENANO`**. It will flash and reboot automatically as `Microsoft Corporation — Controller (045E:028E)`.
 
-### 2. Pair Your Xbox Nano Controller
-1. Plug the bridge into your target machine (or computer).
-2. Hold the **Pair** button on your Xbox Nano Controller until the Xbox logo flashes rapidly.
-3. The bridge scans automatically on boot, pairs and bonds over BLE, and immediately starts streaming XInput!
+### 2. Pair Your Controller(s)
+1. Plug the bridge into your target machine (or computer). While 0 controllers are connected, release builds keep USB detached (`USB:IDLE`) so no ghost controller is reported to the host.
+2. Hold the **Pair** button on your Xbox Nano (or Series X|S / One S / Elite 2 / Adaptive) controller until the Xbox logo flashes rapidly.
+3. The bridge scans automatically on boot, pairs and bonds over BLE, and immediately enumerates as a Wired Xbox 360 Controller (`045E:028E`)!
+4. To add a **2nd, 3rd, or 4th controller**, simply power it on (or hold **Pair** for a new controller). The bridge keeps scanning in the background whenever fewer than 4 ports are occupied and automatically scales USB to match the exact number of connected controllers (`USB:2P`, `USB:3P`, `USB:4P`).
+
+### Multi-Controller Mode (Up to 4 Players) & Live Port Swapping
+- **Single-controller view (`1P`):** When 1 controller is connected, the dongle presents an authentic single-interface Wired Xbox 360 Controller (`045E:028E`, `FF/FF/FF`), and the `nice!view` displays the full live stick, trigger, and button visualizer.
+- **Multi-controller view (`2P–4P`):** When 2 to 4 controllers are connected simultaneously, the dongle automatically switches to a multi-interface `045E:028E` composite device (one `FF/5D/01` interface per active controller, with no shared `iSerialNumber` so Apple `GameController.framework` on macOS & iPadOS registers each gamepad independently alongside Windows, Linux, SteamOS, Raspberry Pi, and MiSTer). The `nice!view` switches to the **4-Port Overview** showing each port's badge, D-pad swap arrow (`↑ → ↓ ←`), controller model (`NANO`, `XBSX`, `XB1S`, `ELIT`, `ADPT`), battery %, RSSI, and live input indicator.
+- **Live Port Swapping (Zero USB Drop):** Hold **`Back + LB + RB + D-Pad`** on any connected controller to move or swap it to any port in place without disconnecting USB:
+  - **`Back + LB + RB + D-Pad Up (↑)`** → **Port 1 (`P1`)**
+  - **`Back + LB + RB + D-Pad Right (→)`** → **Port 2 (`P2`)**
+  - **`Back + LB + RB + D-Pad Down (↓)`** → **Port 3 (`P3`)**
+  - **`Back + LB + RB + D-Pad Left (←)`** → **Port 4 (`P4`)**
+  *(The combo inputs are suppressed from reaching the host, and a brief toast banner confirms the swap on the `nice!view`.)*
+- **Consistent Host Player Order:** Whenever the host sends XInput Player LED assignments (`0x02–0x09`), the bridge automatically aligns `P1–P4` to the host's Player 1–4 interfaces, and staggers initial HID reports so first-arrival hosts preserve ascending port order.
+- **No Ghost Controllers:** When a controller turns off, its USB interface is cleanly removed after a 2-second debounce (so brief reconnects don't flicker USB).
 
 ### Pairing Multiple or Reset Controllers
-- Stores up to **4 bonded controllers** (`CONFIG_BT_MAX_PAIRED=4`) and overwrites the oldest slot automatically. Whenever no controller is connected, the bridge accepts either a bonded controller or any new Xbox Nano Controller in pairing mode.
+- Stores up to **8 bonded controllers** (`CONFIG_BT_MAX_PAIRED=8`) and overwrites the oldest slot automatically. Whenever fewer than 4 controllers are connected, the bridge accepts bonded controllers or any new Xbox BLE controller in pairing mode.
 - **Switching hosts:** Try powering on the controller normally first. If it keeps advertising for a connection while connected without input, the bridge disconnects and retries once without deleting the bond. If that fails, it waits for **Pair** or a 15-second gap in that controller's advertisements instead of repeatedly reconnecting. A healthy idle controller isn't disconnected just because it's quiet.
 - **If the controller is still blinking or was reset:** Hold **Pair** until the logo flashes rapidly. Pairing Mode (`BT_UUID_HIDS`) overrides the retry pause and lets the bridge replace the old bond. No need to unplug the bridge or clear other controllers.
 - **Manual bond clear:** Short **`022` (`D4`) → `GND`** for **3 seconds** (or run `bridge clear` in a `debug` build).
@@ -109,11 +131,13 @@ Both cases print **100% support-free** (`0.4 mm` nozzle, `0.2 mm` layer height, 
 ## Debugging Over USB Serial (`debug` Builds)
 
 Connect to the USB CDC ACM serial port (`screen /dev/cu.usbmodem* 115200` on macOS, or PuTTY / `tio` on Windows/Linux) for live BLE/HID logs and interactive shell commands:
-- `bridge status` — BLE state, peer address/RSSI, battery %, USB XInput state, and live sticks/triggers/buttons. `PKT` counts valid gamepad notifications, not battery updates or probe reads.
-- `bridge scan` — disconnect and restart BLE scanning.
+- `bridge status` — active USB XInput interface count, BLE state, and per-port details (`P1–P4`: model, peer address, RSSI, battery %, host LED, packet count, and live buttons).
+- `bridge scan` — disconnect all controllers and restart BLE scanning.
 - `bridge clear` — clear all saved BLE bonds and re-pair.
-- `bridge probe` — log a direct GATT read of HID Report `0x01`. This can return static data even while buttons are pressed; use `bridge status` to verify live input.
-- `bridge test` — send a 250 ms synthetic Xbox 360 **A** button press to verify USB XInput on the host.
+- `bridge swap <1..4> <1..4>` — swap or move controllers between ports live.
+- `bridge mode [0..4|auto]` — inspect or force the number of exposed `045E:028E` USB XInput interfaces (`auto` matches connected controllers).
+- `bridge probe [1..4]` — log a direct GATT read of HID Report `0x01` on the chosen port.
+- `bridge test [1..4]` — send a 250 ms synthetic Xbox 360 **A** button press on the chosen port to verify USB XInput on the host.
 - `bridge bootloader` — reboot straight into the `NICENANO` UF2 bootloader without tapping `RST`.
 
 ---
