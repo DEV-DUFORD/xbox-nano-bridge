@@ -2,7 +2,7 @@
 
 [![Build Firmware & Release](https://github.com/DEV-DUFORD/xbox-nano-bridge/actions/workflows/build.yml/badge.svg)](https://github.com/DEV-DUFORD/xbox-nano-bridge/actions/workflows/build.yml)
 
-Turn a **$20 `nice!nano v2.0`** (nRF52840)—and an optional **`nice!view`** display—into a compact, low-latency wireless USB-C dongle that makes Microsoft's **Xbox Nano Controller** (`045E:0B4F`) appear to any host as a **standard Wired Xbox 360 Controller (`045E:028E`, XInput)**.
+Turn a **$20 `nice!nano v2.0`** (nRF52840)—and an optional **`nice!view`** display—into a compact, low-latency wireless USB-C dongle that makes Microsoft's **Xbox Nano Controller** (`045E:0B4F`)—as well as **Xbox Series X|S** (`045E:0B13`), **Xbox One S BLE**, **Xbox Elite Series 2 BLE**, and **Xbox Adaptive BLE** controllers—appear to any host as a **standard Wired Xbox 360 Controller (`045E:028E`, XInput)**.
 
 <p align="center">
   <img src="docs/images/connected.jpg" alt="Xbox Nano Controller connected to Xbox Nano Bridge showing live input and battery" width="49%" />
@@ -12,7 +12,8 @@ Turn a **$20 `nice!nano v2.0`** (nRF52840)—and an optional **`nice!view`** dis
 ## Why?
 Unlike standard wired Xbox One / Series controllers (`045E:0B12`), Microsoft's 2026 **Xbox Nano Controller** exposes only a raw USB HID interface (`045E:0B4E`, no USB GIP) and a Bluetooth LE HID descriptor (`045E:0B4F`) with trigger/button quirks that older PCs, consoles, tablets, Linux/retro boxes, and USB adapters don't recognize.
 
-**Xbox Nano Bridge** solves that cleanly in hardware:
+**Xbox Nano Bridge** solves that cleanly in hardware—and works with the rest of Microsoft's Xbox Bluetooth LE lineup too:
+- **Supported BLE Controllers:** Xbox Nano (`045E:0B4F`), Xbox Series X|S (`045E:0B13`), Xbox One S BLE (`045E:0B20` / `02FD` / `02E0`), Xbox Elite Series 2 BLE (`045E:0B22` / `0B05`), and Xbox Adaptive BLE (`045E:0B21` / `0B0C`) — with **XInput rumble forwarding** (`Report 0x03`) for controllers with vibration motors!
 - **Controller side:** Pairs wirelessly over Bluetooth LE (dedicated nRF52840 radio at `7.5–15 ms`, `latency = 0`).
 - **Host side:** Presents a genuine single-interface **Wired Xbox 360 Controller (`045E:028E`)** over USB-C—plug-and-play on Windows, macOS, iPadOS/iOS, Linux (`xpad`), SteamOS, Raspberry Pi, MiSTer, and older USB adapters.
 - **Latency:** Only **`~2 ms` average added bridge overhead** (`< 0.05 ms` CPU translation + `~2 ms` avg USB 250 Hz poll wait).
@@ -50,13 +51,14 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 
 ### Pairing Multiple or Reset Controllers
 - Stores up to **4 bonded controllers** (`CONFIG_BT_MAX_PAIRED=4`) and overwrites the oldest slot automatically. Whenever no controller is connected, the bridge accepts either a bonded controller or any new Xbox Nano Controller in pairing mode.
-- **Switching between multiple hosts/dongles or after resetting a controller:** Hold **Pair** on the Xbox Nano Controller—the bridge detects Pairing Mode (`BT_UUID_HIDS`), clears any stale bond automatically, and pairs fresh in under a second (and runs a passive check to drop inactive-host connections cleanly).
+- **Switching hosts:** Try powering on the controller normally first. If it keeps advertising for a connection while connected without input, the bridge disconnects and retries once without deleting the bond. If that fails, it waits for **Pair** or a 15-second gap in that controller's advertisements instead of repeatedly reconnecting. A healthy idle controller isn't disconnected just because it's quiet.
+- **If the controller is still blinking or was reset:** Hold **Pair** until the logo flashes rapidly. Pairing Mode (`BT_UUID_HIDS`) overrides the retry pause and lets the bridge replace the old bond. No need to unplug the bridge or clear other controllers.
 - **Manual bond clear:** Short **`022` (`D4`) → `GND`** for **3 seconds** (or run `bridge clear` in a `debug` build).
 
 ### Onboard Blue LED Patterns (No Screen Needed)
 - **Fast blink (200 ms):** Scanning / waiting for Xbox Nano Controller.
-- **Double blink:** Connecting, pairing, or discovering GATT HID service.
-- **Solid ON:** Connected and streaming XInput over USB.
+- **Double blink:** Connecting, pairing, discovering GATT HID service, or checking the connection for input.
+- **Solid ON:** Controller connected and USB ready. A healthy idle controller may not send its first report until you move a stick or press a button.
 - **Slow blink (500 ms):** Connected to controller, waiting for USB host enumeration.
 
 ---
@@ -73,7 +75,7 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 | **`VCC`** | 3.3 V Power | **`VCC`** | `VCC` | **Do NOT use `RAW` (5 V)!** |
 | **`GND`** | Ground | **`GND`** | `GND` | Any `GND` pin |
 
-The `nice!view` displays live BLE status, battery percentage, RSSI, USB host status, player indicator (`P1–P4`), dual analog sticks (with `L3`/`R3` click highlight), `LT`/`RT` trigger bars, and inverted badges for every button (`A B X Y LB RB BK GD ST L3 R3` + D-Pad `U D L R`).
+The `nice!view` automatically identifies the connected controller (`NANO>360`, `XBSX>360`, `XB1S>360`, `ELIT>360`, `ADPT>360`) and displays live BLE status, battery percentage, RSSI, USB host status, player indicator (`P1–P4`), dual analog sticks (with `L3`/`R3` click highlight), `LT`/`RT` trigger bars, and inverted badges for every button (`A B X Y LB RB BK GD ST L3 R3` + D-Pad `U D L R`).
 
 *(Need the screen rotated 180°? Toggle `CONFIG_BRIDGE_DISPLAY_ROTATE_180` in `Kconfig` and rebuild.)*
 
@@ -86,7 +88,7 @@ Both cases print **100% support-free** (`0.4 mm` nozzle, `0.2 mm` layer height, 
 ### 1. Stacked `nice!nano` + `nice!view` Case (`enclosure/`)
 - **Dimensions:** `42.6 × 24.6 × 17.2 mm`
 - **Files:** [`enclosure/xbox_nano_bridge_bottom.stl`](enclosure/xbox_nano_bridge_bottom.stl) (prints upright) and [`enclosure/xbox_nano_bridge_top.stl`](enclosure/xbox_nano_bridge_top.stl) (prints bezel-down).
-- **Features:** `8.2 mm` internal wire cavity, `1.3 mm` PCB standoffs (clears SMD components in either orientation), 4 integral top-lid PCB hold-down legs (prevents PCB pivot when unplugging USB-C), tailored `10.0 × 4.2 mm` USB-C cutout, 45° chamfered `nice!view` bezel, flush 4-tab snap fit, and rear pry notch.
+- **Features:** `8.2 mm` internal wire cavity, `1.3 mm` PCB standoffs (fits `nice!nano` mounted component-side down), 4 integral top-lid PCB hold-down legs (prevents PCB pivot when unplugging USB-C), tailored `10.0 × 4.2 mm` USB-C cutout, 45° chamfered `nice!view` bezel, flush 4-tab snap fit, and rear pry notch.
 
 <p align="center">
   <img src="enclosure/enclosure_preview.png" alt="nice!view stacked enclosure preview" width="85%" />
@@ -94,8 +96,8 @@ Both cases print **100% support-free** (`0.4 mm` nozzle, `0.2 mm` layer height, 
 
 ### 2. Ultra-Slim Screenless Dongle (`enclosure/slim/`) — *Zero Soldering*
 - **Dimensions:** `41.0 × 24.6 × 10.6 mm`
-- **Files:** [`enclosure/slim/xbox_nano_bridge_slim_bottom.stl`](enclosure/slim/xbox_nano_bridge_slim_bottom.stl) (prints upright) and [`enclosure/slim/xbox_nano_bridge_slim_top.stl`](enclosure/slim/xbox_nano_bridge_slim_top.stl) (prints top-face down).
-- **Features:** Fits a completely unmodified `nice!nano v2.0` (`1.3 mm` standoffs + 4 integral top-lid clamping posts), tailored `10.0 × 4.2 mm` USB-C cutout, chamfered top viewport for the onboard blue status LED, and rear pry notch.
+- **Files:** [`enclosure/slim/xbox_nano_bridge_slim_bottom.stl`](enclosure/slim/xbox_nano_bridge_slim_bottom.stl) (prints upright, includes the chamfered LED viewport aligned over the face-down `nice!nano` blue LED) and [`enclosure/slim/xbox_nano_bridge_slim_top.stl`](enclosure/slim/xbox_nano_bridge_slim_top.stl) (prints flat, smooth snap-on cover with 4 PCB hold-down posts).
+- **Features:** Fits a completely unmodified `nice!nano v2.0` mounted component-side down (`1.3 mm` standoffs + 4 integral hold-down posts), tailored `10.0 × 4.2 mm` USB-C cutout, precision-aligned chamfered blue status-LED viewport, and rear pry notch.
 
 <p align="center">
   <img src="docs/images/slim.jpg" alt="Printed ultra-slim screenless Xbox Nano Bridge next to Xbox Nano Controller" width="49%" />
@@ -107,10 +109,10 @@ Both cases print **100% support-free** (`0.4 mm` nozzle, `0.2 mm` layer height, 
 ## Debugging Over USB Serial (`debug` Builds)
 
 Connect to the USB CDC ACM serial port (`screen /dev/cu.usbmodem* 115200` on macOS, or PuTTY / `tio` on Windows/Linux) for live BLE/HID logs and interactive shell commands:
-- `bridge status` — BLE state, peer address/RSSI, battery %, USB XInput state, and live sticks/triggers/buttons.
+- `bridge status` — BLE state, peer address/RSSI, battery %, USB XInput state, and live sticks/triggers/buttons. `PKT` counts valid gamepad notifications, not battery updates or probe reads.
 - `bridge scan` — disconnect and restart BLE scanning.
 - `bridge clear` — clear all saved BLE bonds and re-pair.
-- `bridge probe` — trigger an on-demand GATT read of HID Report `0x01`.
+- `bridge probe` — log a direct GATT read of HID Report `0x01`. This can return static data even while buttons are pressed; use `bridge status` to verify live input.
 - `bridge test` — send a 250 ms synthetic Xbox 360 **A** button press to verify USB XInput on the host.
 - `bridge bootloader` — reboot straight into the `NICENANO` UF2 bootloader without tapping `RST`.
 

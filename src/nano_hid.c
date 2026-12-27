@@ -67,21 +67,12 @@ void nano_hid_neutral_xinput(uint8_t xinput_out[XINPUT_REPORT_SIZE])
 	xinput_out[1] = XINPUT_REPORT_SIZE;
 }
 
-bool nano_hid_to_xinput(const uint8_t *data, size_t len,
-			uint8_t xinput_out[XINPUT_REPORT_SIZE],
-			struct bridge_controller_state *state_out)
+static bool parse_xbox_payload(const uint8_t *p, size_t len, uint16_t pid,
+			       bool has_separate_guide, bool guide_pressed,
+			       uint8_t xinput_out[XINPUT_REPORT_SIZE],
+			       struct bridge_controller_state *state_out)
 {
-	const uint8_t *p;
-
-	if (data == NULL || xinput_out == NULL) {
-		return false;
-	}
-
-	if (len == 15U) {
-		p = data;
-	} else if (len == 16U && data[0] == 0x01U) {
-		p = data + 1;
-	} else {
+	if (p == NULL || xinput_out == NULL || len < 15U) {
 		return false;
 	}
 
@@ -127,43 +118,61 @@ bool nano_hid_to_xinput(const uint8_t *data, size_t len,
 		break;
 	}
 
-	uint16_t nano_btns = read_le16(&p[13]);
 	uint8_t b0 = dpad;
 	uint8_t b1 = 0;
 
-	if (nano_btns & NANO_BTN_MENU) {
-		b0 |= XINPUT_BTN_START;
-	}
-	if (nano_btns & NANO_BTN_VIEW) {
-		b0 |= XINPUT_BTN_BACK;
-	}
-	if (nano_btns & NANO_BTN_LS) {
-		b0 |= XINPUT_BTN_LS;
-	}
-	if (nano_btns & NANO_BTN_RS) {
-		b0 |= XINPUT_BTN_RS;
-	}
+	/* Legacy Xbox One S firmware 3.1 (045E:02E0, 15-byte packed buttons) */
+	if (len == 15U && pid == XBOX_ONES_PID_BLE_OLD) {
+		uint8_t d0 = p[13];
+		uint8_t d1 = p[14];
 
-	if (nano_btns & NANO_BTN_LB) {
-		b1 |= XINPUT_BTN_LB;
-	}
-	if (nano_btns & NANO_BTN_RB) {
-		b1 |= XINPUT_BTN_RB;
-	}
-	if (nano_btns & NANO_BTN_GUIDE) {
-		b1 |= XINPUT_BTN_GUIDE;
-	}
-	if (nano_btns & NANO_BTN_A) {
-		b1 |= XINPUT_BTN_A;
-	}
-	if (nano_btns & NANO_BTN_B) {
-		b1 |= XINPUT_BTN_B;
-	}
-	if (nano_btns & NANO_BTN_X) {
-		b1 |= XINPUT_BTN_X;
-	}
-	if (nano_btns & NANO_BTN_Y) {
-		b1 |= XINPUT_BTN_Y;
+		if (d0 & 0x01U) { b1 |= XINPUT_BTN_A; }
+		if (d0 & 0x02U) { b1 |= XINPUT_BTN_B; }
+		if (d0 & 0x04U) { b1 |= XINPUT_BTN_X; }
+		if (d0 & 0x08U) { b1 |= XINPUT_BTN_Y; }
+		if (d0 & 0x10U) { b1 |= XINPUT_BTN_LB; }
+		if (d0 & 0x20U) { b1 |= XINPUT_BTN_RB; }
+		if (d0 & 0x40U) { b0 |= XINPUT_BTN_BACK; }
+		if (d0 & 0x80U) { b0 |= XINPUT_BTN_START; }
+		if (d1 & 0x01U) { b0 |= XINPUT_BTN_LS; }
+		if (d1 & 0x02U) { b0 |= XINPUT_BTN_RS; }
+		if (guide_pressed) { b1 |= XINPUT_BTN_GUIDE; }
+	} else {
+		/* Standard sparse 16-bit button word shared by Xbox Nano (0B4F),
+		 * Xbox Series X|S (0B13), Xbox One S 4.x/5.x (02FD/0B20),
+		 * Elite Series 2 (0B05/0B22), and Adaptive (0B0C/0B21).
+		 */
+		uint16_t btns = read_le16(&p[13]);
+
+		if (btns & NANO_BTN_MENU)  { b0 |= XINPUT_BTN_START; }
+		if (btns & NANO_BTN_VIEW)  { b0 |= XINPUT_BTN_BACK; }
+		if (btns & NANO_BTN_LS)    { b0 |= XINPUT_BTN_LS; }
+		if (btns & NANO_BTN_RS)    { b0 |= XINPUT_BTN_RS; }
+
+		if (btns & NANO_BTN_LB)    { b1 |= XINPUT_BTN_LB; }
+		if (btns & NANO_BTN_RB)    { b1 |= XINPUT_BTN_RB; }
+		if (btns & NANO_BTN_A)     { b1 |= XINPUT_BTN_A; }
+		if (btns & NANO_BTN_B)     { b1 |= XINPUT_BTN_B; }
+		if (btns & NANO_BTN_X)     { b1 |= XINPUT_BTN_X; }
+		if (btns & NANO_BTN_Y)     { b1 |= XINPUT_BTN_Y; }
+
+		if (has_separate_guide) {
+			if (guide_pressed) { b1 |= XINPUT_BTN_GUIDE; }
+		} else if (btns & NANO_BTN_GUIDE) {
+			b1 |= XINPUT_BTN_GUIDE;
+		}
+
+		/* Older Xbox One S / Elite 2 4.x firmware places Back in byte 15 bit 0
+		 * (on Xbox Series X|S 0B13 and 5.x firmware, byte 15 bit 0 is Share).
+		 */
+		if (len >= 16U &&
+		    (pid == XBOX_ONES_PID_BLE ||
+		     pid == XBOX_ELITE2_PID_BLE ||
+		     pid == XBOX_ADAPTIVE_PID_BLE)) {
+			if (p[15] & 0x01U) {
+				b0 |= XINPUT_BTN_BACK;
+			}
+		}
 	}
 
 	memset(xinput_out, 0, XINPUT_REPORT_SIZE);
@@ -190,4 +199,31 @@ bool nano_hid_to_xinput(const uint8_t *data, size_t len,
 	}
 
 	return true;
+}
+
+bool xbox_ble_hid_to_xinput(const uint8_t *data, size_t len, uint16_t pid,
+			    bool has_separate_guide, bool guide_pressed,
+			    uint8_t xinput_out[XINPUT_REPORT_SIZE],
+			    struct bridge_controller_state *state_out)
+{
+	return parse_xbox_payload(data, len, pid, has_separate_guide, guide_pressed,
+				  xinput_out, state_out);
+}
+
+bool nano_hid_to_xinput(const uint8_t *data, size_t len,
+			uint8_t xinput_out[XINPUT_REPORT_SIZE],
+			struct bridge_controller_state *state_out)
+{
+	if (data == NULL) {
+		return false;
+	}
+	if (len == 15U) {
+		return parse_xbox_payload(data, 15U, XBOX_NANO_PID_BLE, false, false,
+					  xinput_out, state_out);
+	}
+	if (len == 16U && data[0] == 0x01U) {
+		return parse_xbox_payload(data + 1, 15U, XBOX_NANO_PID_BLE, false, false,
+					  xinput_out, state_out);
+	}
+	return false;
 }

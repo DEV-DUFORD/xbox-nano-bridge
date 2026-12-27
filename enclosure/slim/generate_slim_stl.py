@@ -186,6 +186,18 @@ def build_bottom_tray():
             groove = groove.rotate((90.0, 0.0, 90.0)).translate((sx, 0.0, 0.0))
             tray = tray - groove
 
+    # --- Crisp chamfered status-LED viewport directly over face-down nice!nano blue LED ---
+    # Calibrated to sub-mm from straight-on hardware photo:
+    # 10.3 mm from outer USB-C face (X=-10.2), 4.9 mm toward 006/008 pin row (+Y).
+    led_x = -INNER_L / 2.0 + 8.3  # -10.2 mm
+    led_y = 4.9
+    led_hole = m3d.Manifold.cylinder(FLOOR_H + 1.0, 1.15, 1.15, 32)
+    led_hole = led_hole.translate((led_x, led_y, -0.5))
+    # Build-plate 45-deg chamfer (narrows as Z rises -> 100% support-free)
+    led_chamf = m3d.Manifold.cylinder(0.65, 1.75, 1.15, 32)
+    led_chamf = led_chamf.translate((led_x, led_y, -0.05))
+    tray = tray - led_hole - led_chamf
+
     # --- Fingernail pry notch on back (+X) seam ---
     tray = tray - box_at(OUTER_L / 2.0 - 0.9, OUTER_L / 2.0 + 1.0, -3.0, 3.0, SEAM_Z - 1.0, SEAM_Z + 0.5)
 
@@ -202,14 +214,6 @@ def build_top_lid():
     cavity = rounded_box(INNER_L, INNER_W, Z_LID_INNER - SEAM_Z + 1.0, inner_r)
     cavity = cavity.translate((0.0, 0.0, SEAM_Z - 1.0))
     lid = outer - cavity
-
-    # --- Sleek chamfered top status-LED viewport (centered behind USB-C port) ---
-    led_x = -INNER_L / 2.0 + 6.5
-    led_hole = m3d.Manifold.cylinder(ROOF_H + 1.0, 1.15, 1.15, 32)
-    led_hole = led_hole.translate((led_x, 0.0, Z_LID_INNER - 0.5))
-    led_chamf = m3d.Manifold.cylinder(0.8, 1.15, 1.85, 32)
-    led_chamf = led_chamf.translate((led_x, 0.0, TOTAL_H - 0.75))
-    lid = lid - led_hole - led_chamf
 
     # --- 4 Integral PCB Hold-Down Clamping Posts (sandwiches bare nice!nano flat) ---
     # Sits over outer pin-pad edges (Y = +/-6.8..8.5 mm, outside center SMD area & inside
@@ -279,17 +283,17 @@ def render_preview(bottom_tm, top_tm, out_png):
     draw = ImageDraw.Draw(img)
 
     panels = [
-        ("1. Slim Dongle Assembled (41.0 x 24.6 x 10.6 mm, Top LED Port)",
+        ("1. Slim Dongle Assembled (41.0 x 24.6 x 10.6 mm, Smooth Cover)",
          [(bottom_tm, (70, 82, 98)), (top_tm, (135, 152, 175))],
          (0, 0, 640, 370), 32, -130, 10.0),
         ("2. Exploded Assembly (Snap-Fit Alignment)",
          [(bottom_tm, (70, 82, 98)),
           (top_tm.copy().apply_translation((0, 0, 10.0)), (135, 152, 175))],
          (640, 0, 1280, 370), 26, -135, 8.8),
-        ("3. Bottom Tray (nice!nano cradle + springy rear latch + USB-C)",
+        ("3. Tray Interior (nice!nano face-down cradle + LED port + USB-C)",
          [(bottom_tm, (70, 82, 98))],
          (0, 370, 640, 740), 42, -50, 10.0),
-        ("4. Top Lid Print Orientation (upside-down, 4 snap tabs + LED port)",
+        ("4. Smooth Cover Print Orientation (4 snap tabs + 4 PCB clamps)",
          [(top_tm.copy().apply_transform(trimesh.transformations.rotation_matrix(math.pi, [1, 0, 0]))
            .apply_translation((0, 0, TOTAL_H)), (135, 152, 175))],
          (640, 370, 1280, 740), 40, -130, 10.0),

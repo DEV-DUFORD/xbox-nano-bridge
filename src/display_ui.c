@@ -8,6 +8,7 @@
 #include <zephyr/logging/log.h>
 
 #include "bridge_state.h"
+#include "nano_hid.h"
 
 LOG_MODULE_REGISTER(display_ui, LOG_LEVEL_INF);
 
@@ -198,6 +199,31 @@ static void draw_trigger_bar(int x, int y, int w, int h, uint8_t val)
 	}
 }
 
+static const char *header_for_pid(uint16_t pid, enum bridge_ble_status ble_st)
+{
+	if (ble_st != BRIDGE_BLE_CONNECTED) {
+		return "XBOX>360";
+	}
+	switch (pid) {
+	case XBOX_NANO_PID_BLE:
+		return "NANO>360";
+	case XBOX_SERIES_PID_BLE:
+		return "XBSX>360";
+	case XBOX_ONES_PID_BLE:
+	case XBOX_ONES_PID_BLE_OLD:
+	case XBOX_ONES_PID_BLE_NEW:
+		return "XB1S>360";
+	case XBOX_ELITE2_PID_BLE:
+	case XBOX_ELITE2_PID_BLE_NEW:
+		return "ELIT>360";
+	case XBOX_ADAPTIVE_PID_BLE:
+	case XBOX_ADAPTIVE_PID_BLE_NEW:
+		return "ADPT>360";
+	default:
+		return "XBOX>360";
+	}
+}
+
 static void render_status(const struct bridge_status *st)
 {
 	char line[32];
@@ -206,7 +232,7 @@ static void render_status(const struct bridge_status *st)
 
 	/* Inverted dark header bar (y = 0..10) */
 	fb_fill_rect(0, 0, DISP_W, 11, true);
-	fb_draw_text(3, 2, "NANO>360", false);
+	fb_draw_text(3, 2, header_for_pid(st->pid, st->ble_status), false);
 
 	if (st->battery_pct <= 100) {
 		snprintf(line, sizeof(line), "BAT:%3u%%", st->battery_pct);

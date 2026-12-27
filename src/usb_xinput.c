@@ -10,6 +10,7 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/usb/usbd.h>
 
+#include "ble_central.h"
 #include "bridge_state.h"
 
 LOG_MODULE_REGISTER(usb_xinput, LOG_LEVEL_INF);
@@ -197,8 +198,9 @@ static void handle_host_out_packet(const uint8_t *data, size_t len)
 		LOG_INF("Host XInput LED cmd: 0x%02x", data[2]);
 		bridge_state_set_xinput_led(data[2]);
 	} else if (len >= 8 && data[0] == 0x00 && data[1] == 0x08) {
-		/* Rumble command (Xbox Nano has no vibration motors; ACK & ignore) */
+		/* Forward XInput rumble to BLE controller (skipped on motorless Xbox Nano) */
 		LOG_DBG("Host XInput rumble: big=%u small=%u", data[3], data[4]);
+		ble_central_set_rumble(data[3], data[4]);
 	}
 }
 

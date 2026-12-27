@@ -50,6 +50,8 @@ void bridge_state_set_ble(enum bridge_ble_status st, const char *event)
 	if (st == BRIDGE_BLE_IDLE || st == BRIDGE_BLE_SCANNING) {
 		g_state.battery_pct = 0xFF;
 		g_state.rssi = 0;
+		g_state.vid = 0;
+		g_state.pid = 0;
 		memset(&g_state.input, 0, sizeof(g_state.input));
 	}
 	k_mutex_unlock(&state_lock);

@@ -70,6 +70,62 @@ int main(void)
 	raw16[0] = 0x05;
 	assert(!nano_hid_to_xinput(raw16, 16, out, &st));
 
-	printf("ALL nano_hid_to_xinput TESTS PASSED!\n");
+	/* 5. Xbox Series X|S (045E:0B13) 16-byte BLE payload:
+	 *    - data[0] == 0x01 (LX low byte!) must NOT be misread as Report ID!
+	 *    - byte 15 bit 0 is Share and must NOT trigger Back!
+	 */
+	uint8_t sx16[16];
+	memset(sx16, 0, sizeof(sx16));
+	put_le16(&sx16[0], 0x8001); /* LX low byte == 0x01 -> +1 */
+	put_le16(&sx16[2], 32768);
+	put_le16(&sx16[4], 32768);
+	put_le16(&sx16[6], 32768);
+	put_le16(&sx16[13], 0x0001U); /* A button */
+	sx16[15] = 0x01U;             /* Share button */
+	assert(xbox_ble_hid_to_xinput(sx16, sizeof(sx16), XBOX_SERIES_PID_BLE,
+				      false, false, out, &st));
+	assert(get_le16s(&out[6]) == 1);
+	assert(out[3] == 0x10); /* A pressed */
+	assert((out[2] & 0x20) == 0); /* Share must NOT set Back on Series X|S */
+
+	/* 6. Xbox Elite Series 2 (045E:0B22) 19-byte BLE payload */
+	uint8_t elite19[19];
+	memset(elite19, 0, sizeof(elite19));
+	put_le16(&elite19[0], 32768);
+	put_le16(&elite19[2], 32768);
+	put_le16(&elite19[4], 32768);
+	put_le16(&elite19[6], 32768);
+	put_le16(&elite19[13], 0x0810U); /* Y + Menu(Start) */
+	assert(xbox_ble_hid_to_xinput(elite19, sizeof(elite19), XBOX_ELITE2_PID_BLE_NEW,
+				      false, false, out, &st));
+	assert(out[2] == 0x10 && out[3] == 0x80);
+
+	/* 7. Legacy Xbox One S fw 3.1 (045E:02E0) 15-byte packed + separate Guide */
+	uint8_t ones15[15];
+	memset(ones15, 0, sizeof(ones15));
+	put_le16(&ones15[0], 32768);
+	put_le16(&ones15[2], 32768);
+	put_le16(&ones15[4], 32768);
+	put_le16(&ones15[6], 32768);
+	ones15[13] = 0x04U | 0x40U; /* X + Back in packed layout */
+	ones15[14] = 0x01U;         /* LS */
+	assert(xbox_ble_hid_to_xinput(ones15, sizeof(ones15), XBOX_ONES_PID_BLE_OLD,
+				      true, true, out, &st));
+	assert(out[2] == (0x20 | 0x40)); /* Back + LS */
+	assert(out[3] == (0x40 | 0x04)); /* X + separate Guide */
+
+	/* 8. Older Xbox One S fw 4.8 (045E:02FD) 16-byte Back in byte 15 bit 0 */
+	uint8_t ones16[16];
+	memset(ones16, 0, sizeof(ones16));
+	put_le16(&ones16[0], 32768);
+	put_le16(&ones16[2], 32768);
+	put_le16(&ones16[4], 32768);
+	put_le16(&ones16[6], 32768);
+	ones16[15] = 0x01U; /* Back on fw 4.8 */
+	assert(xbox_ble_hid_to_xinput(ones16, sizeof(ones16), XBOX_ONES_PID_BLE,
+				      true, false, out, &st));
+	assert((out[2] & 0x20) != 0); /* Back set */
+
+	printf("ALL Xbox BLE HID -> XInput TESTS PASSED!\n");
 	return 0;
 }

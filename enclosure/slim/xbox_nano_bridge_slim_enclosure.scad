@@ -117,6 +117,10 @@ module slim_bottom_tray() {
                             ]);
             }
 
+        // Blue-LED viewport directly over face-down nice!nano LED (X=-10.2, Y=+4.9)
+        translate([-INNER_L/2 + 8.3, 4.9, -0.5]) cylinder(h = FLOOR_H + 1.0, r = 1.15);
+        translate([-INNER_L/2 + 8.3, 4.9, -0.05]) cylinder(h = 0.65, r1 = 1.75, r2 = 1.15);
+
         // Back seam fingernail pry notch
         box_at(OUTER_L/2 - 0.9, OUTER_L/2 + 1.0, -3.0, 3.0, SEAM_Z - 1.0, SEAM_Z + 0.5);
     }
@@ -124,7 +128,6 @@ module slim_bottom_tray() {
 
 module slim_top_lid() {
     lid_h = TOTAL_H - SEAM_Z;
-    led_x = -INNER_L/2 + 6.5;
 
     union() {
         difference() {
@@ -133,9 +136,6 @@ module slim_top_lid() {
             translate([0, 0, SEAM_Z - 1])
                 linear_extrude(Z_LID_INNER - SEAM_Z + 1)
                     rrect(INNER_L, INNER_W, max(1.2, CORNER_R - WALL));
-            // Top blue-LED viewport with 45-deg chamfer
-            translate([led_x, 0, Z_LID_INNER - 0.5]) cylinder(h = ROOF_H + 1.0, r = 1.15);
-            translate([led_x, 0, TOTAL_H - 0.75]) cylinder(h = 0.8, r1 = 1.15, r2 = 1.85);
         }
 
         // 4 integral PCB hold-down clamping posts (prevents PCB lift on USB-C unplug)
