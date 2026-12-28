@@ -25,15 +25,12 @@
 
 #include "bridge_state.h"
 #include "nano_hid.h"
+#include "reconnect.h"
 #include "usb_xinput.h"
 
 LOG_MODULE_REGISTER(ble_central, LOG_LEVEL_INF);
 
 #define BLE_APPEARANCE_GAMEPAD  0x03C4U
-#define NOTIFY_GRACE_MS         500U
-#define ZOMBIE_ADV_SUSTAIN_MS   600
-#define RETRY_QUIET_MS          4000
-#define INPUT_CHECK_WINDOWS     2U
 
 /* Port-swap combo: Back (0x0020) + LB (0x0100) + RB (0x0200) + D-Pad */
 #define COMBO_MOD_MASK          (0x0020U | 0x0100U | 0x0200U)
@@ -66,7 +63,9 @@ struct ble_slot {
 	bool has_separate_guide;
 	bool guide_pressed;
 	bool combo_latched;
-	uint8_t input_checks;
+	bool key_missing;
+	bool inactive_host;
+	struct host_check host_check;
 	atomic_t input_seen;
 
 	uint16_t vid;
@@ -87,7 +86,6 @@ struct ble_slot {
 	struct k_work_delayable bas_delay_work;
 	struct k_work_delayable rumble_work;
 	struct k_work_delayable setup_timeout_work;
-	struct k_work_delayable zombie_recover_work;
 };
 
 static struct ble_slot g_slots[BRIDGE_MAX_PORTS];
@@ -101,25 +99,13 @@ static struct k_work g_dm_pump_work;
 /* Global scanner & connecting state */
 static struct bt_conn *g_connecting_conn;
 static bool g_scanning;
-static bool g_zombie_scan_active;
-static struct ble_slot *g_zombie_target;
-static int64_t g_zombie_first_adv_ms;
-
-static bt_addr_le_t g_pending_bonded_addr;
-static int8_t g_pending_bonded_rssi;
-static bool g_pending_bonded_valid;
-
-static bt_addr_le_t g_retry_peer;
-static int64_t g_retry_after_ms;
-static bt_addr_le_t g_sec_fail_peer;
-static uint8_t g_sec_fail_streak;
+static struct {
+	bt_addr_le_t addr;
+	struct reconnect_retry retry;
+} g_retries[CONFIG_BT_MAX_PAIRED];
 
 static struct k_work_delayable g_rescan_work;
 static struct k_work_delayable g_conn_create_timeout_work;
-static struct k_work_delayable g_bonded_conn_work;
-static struct k_work_delayable g_zombie_scan_start_work;
-static struct k_work_delayable g_zombie_scan_stop_work;
-static struct k_work_delayable g_usb_1p_fallback_work;
 
 static void dm_pump(void);
 static void schedule_rescan(uint32_t delay_ms);
@@ -191,15 +177,15 @@ static struct ble_slot *slot_by_port(uint8_t port)
 	return NULL;
 }
 
-static bool peer_already_connected(const bt_addr_le_t *addr)
+static struct ble_slot *slot_by_addr(const bt_addr_le_t *addr)
 {
 	for (uint8_t i = 0; i < BRIDGE_MAX_PORTS; i++) {
 		if (g_slots[i].conn != NULL &&
 		    bt_addr_le_eq(bt_conn_get_dst(g_slots[i].conn), addr)) {
-			return true;
+			return &g_slots[i];
 		}
 	}
-	return false;
+	return NULL;
 }
 
 static uint8_t active_slot_count(void)
@@ -237,7 +223,9 @@ static struct ble_slot *alloc_slot(struct bt_conn *conn)
 			s->has_separate_guide = false;
 			s->guide_pressed = false;
 			s->combo_latched = false;
-			s->input_checks = 0U;
+			s->key_missing = false;
+			s->inactive_host = false;
+			s->host_check = (struct host_check){0};
 			atomic_clear(&s->input_seen);
 			s->vid = XBOX_VID;
 			s->pid = 0U;
@@ -266,54 +254,56 @@ static void evaluate_usb_mode(void)
 	was_multi = is_multi;
 }
 
-static void usb_1p_fallback_work_fn(struct k_work *work)
-{
-	ARG_UNUSED(work);
-}
-
 /* ---------- Bond helpers ---------- */
-
-struct bond_check_ctx {
-	const bt_addr_le_t *target;
-	bool found;
-	int count;
-};
 
 static void count_bonds_cb(const struct bt_bond_info *info, void *user_data)
 {
-	struct bond_check_ctx *ctx = user_data;
-	ctx->count++;
-	if (ctx->target != NULL && bt_addr_le_cmp(&info->addr, ctx->target) == 0) {
-		ctx->found = true;
-	}
+	ARG_UNUSED(info);
+	int *count = user_data;
+	(*count)++;
 }
 
 static int get_bond_count(void)
 {
-	struct bond_check_ctx ctx = { .target = NULL, .found = false, .count = 0 };
-	bt_foreach_bond(BT_ID_DEFAULT, count_bonds_cb, &ctx);
-	bridge_state_set_paired_exists(ctx.count > 0);
-	return ctx.count;
+	int count = 0;
+	bt_foreach_bond(BT_ID_DEFAULT, count_bonds_cb, &count);
+	bridge_state_set_paired_exists(count > 0);
+	return count;
 }
 
-static bool is_addr_bonded(const bt_addr_le_t *addr)
+static struct reconnect_retry *retry_for_peer(const bt_addr_le_t *addr, bool create)
 {
-	struct bond_check_ctx ctx = { .target = addr, .found = false, .count = 0 };
-	bt_foreach_bond(BT_ID_DEFAULT, count_bonds_cb, &ctx);
-	return ctx.found;
+	size_t free_idx = ARRAY_SIZE(g_retries);
+
+	for (size_t i = 0; i < ARRAY_SIZE(g_retries); i++) {
+		if (g_retries[i].retry.failures == 0U) {
+			free_idx = i;
+		} else if (bt_addr_le_eq(addr, &g_retries[i].addr)) {
+			return &g_retries[i].retry;
+		}
+	}
+	if (!create) {
+		return NULL;
+	}
+	if (free_idx == ARRAY_SIZE(g_retries)) {
+		LOG_ERR("No free bonded peer retry entry");
+		return NULL;
+	}
+	bt_addr_le_copy(&g_retries[free_idx].addr, addr);
+	return &g_retries[free_idx].retry;
 }
 
-static void clear_retry(void)
+static void clear_retry(const bt_addr_le_t *addr)
 {
-	bt_addr_le_copy(&g_retry_peer, BT_ADDR_LE_ANY);
-	g_retry_after_ms = 0;
+	struct reconnect_retry *retry = retry_for_peer(addr, false);
+	if (retry != NULL) {
+		*retry = (struct reconnect_retry){0};
+	}
 }
 
 struct adv_parsed {
 	char name[32];
 	uint16_t appearance;
-	uint8_t flags;
-	bool has_flags;
 	bool has_appearance;
 	bool has_ms_mfg;
 };
@@ -323,12 +313,6 @@ static bool parse_adv_cb(struct bt_data *data, void *user_data)
 	struct adv_parsed *out = user_data;
 
 	switch (data->type) {
-	case BT_DATA_FLAGS:
-		if (data->data_len >= 1) {
-			out->flags = data->data[0];
-			out->has_flags = true;
-		}
-		break;
 	case BT_DATA_NAME_COMPLETE:
 	case BT_DATA_NAME_SHORTENED: {
 		size_t n = MIN(data->data_len, sizeof(out->name) - 1U);
@@ -380,132 +364,6 @@ static void patch_broken_uuids(struct bt_gatt_dm *dm)
 				LOG_INF("Patched malformed Xbox UUID128 -> 0x%04x", uuid16);
 			}
 		}
-	}
-}
-
-static void unpair_and_disconnect_slot(struct ble_slot *slot, const char *reason_event)
-{
-	if (slot == NULL || slot->conn == NULL) {
-		return;
-	}
-
-	const bt_addr_le_t *dst = bt_conn_get_dst(slot->conn);
-	char addr_str[BT_ADDR_LE_STR_LEN];
-	bt_addr_le_to_str(dst, addr_str, sizeof(addr_str));
-
-	LOG_WRN("P%u clearing bond & disconnecting %s (%s)",
-		slot->port + 1U, addr_str, reason_event ? reason_event : "recovery");
-	if (reason_event != NULL) {
-		bridge_state_set_event(reason_event);
-	}
-
-	bt_unpair(BT_ID_DEFAULT, dst);
-	get_bond_count();
-	bt_conn_disconnect(slot->conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-}
-
-/* ---------- Zombie check (only triggered on latency >= 50 with rx == 0) ---------- */
-
-static void stop_zombie_scan(void)
-{
-	k_work_cancel_delayable(&g_zombie_scan_start_work);
-	k_work_cancel_delayable(&g_zombie_scan_stop_work);
-	g_zombie_first_adv_ms = 0;
-	g_zombie_target = NULL;
-	if (g_zombie_scan_active) {
-		g_zombie_scan_active = false;
-		(void)bt_le_scan_stop();
-		g_scanning = false;
-		schedule_rescan(200);
-	}
-}
-
-static void zombie_recover_work_fn(struct k_work *work)
-{
-	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct ble_slot *slot = CONTAINER_OF(dwork, struct ble_slot, zombie_recover_work);
-	struct bt_conn_info info;
-
-	if (slot->conn == NULL || !slot->sec_ok || atomic_get(&slot->input_seen) ||
-	    bt_conn_get_info(slot->conn, &info) || info.state != BT_CONN_STATE_CONNECTED) {
-		return;
-	}
-
-	const bt_addr_le_t *dst = bt_conn_get_dst(slot->conn);
-	bt_addr_le_copy(&g_retry_peer, dst);
-	g_retry_after_ms = k_uptime_get() + RETRY_QUIET_MS;
-	unpair_and_disconnect_slot(slot, "Hold Pair on pad");
-}
-
-static void zombie_scan_cb(const bt_addr_le_t *addr, int8_t rssi,
-			   uint8_t type, struct net_buf_simple *ad)
-{
-	ARG_UNUSED(rssi);
-	ARG_UNUSED(ad);
-
-	struct ble_slot *slot = g_zombie_target;
-	if (!g_zombie_scan_active || slot == NULL || slot->conn == NULL ||
-	    atomic_get(&slot->input_seen)) {
-		return;
-	}
-
-	if ((type == BT_GAP_ADV_TYPE_ADV_IND || type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND) &&
-	    bt_addr_le_eq(addr, bt_conn_get_dst(slot->conn))) {
-		int64_t now = k_uptime_get();
-		if (g_zombie_first_adv_ms == 0) {
-			g_zombie_first_adv_ms = now;
-			return;
-		}
-		if ((now - g_zombie_first_adv_ms) >= ZOMBIE_ADV_SUSTAIN_MS) {
-			if (k_work_schedule(&slot->zombie_recover_work,
-					    K_MSEC(NOTIFY_GRACE_MS)) > 0) {
-				LOG_WRN("P%u peer still sending sustained ADV_IND (zombie)",
-					slot->port + 1U);
-			}
-		}
-	}
-}
-
-static void zombie_scan_stop_work_fn(struct k_work *work)
-{
-	ARG_UNUSED(work);
-	stop_zombie_scan();
-}
-
-static void zombie_scan_start_work_fn(struct k_work *work)
-{
-	ARG_UNUSED(work);
-	struct ble_slot *slot = g_zombie_target;
-
-	if (slot == NULL || slot->conn == NULL || !slot->sec_ok ||
-	    atomic_get(&slot->input_seen) || g_zombie_scan_active ||
-	    g_connecting_conn != NULL) {
-		return;
-	}
-
-	/* Pause normal active scan briefly for a 3 s passive check */
-	if (g_scanning) {
-		(void)bt_scan_stop();
-		g_scanning = false;
-	}
-
-	static const struct bt_le_scan_param passive_param = {
-		.type = BT_LE_SCAN_TYPE_PASSIVE,
-		.options = BT_LE_SCAN_OPT_NONE,
-		.interval = 0x0030,
-		.window = 0x0028,
-	};
-
-	slot->input_checks++;
-	g_zombie_first_adv_ms = 0;
-	int err = bt_le_scan_start(&passive_param, zombie_scan_cb);
-	if (err == 0) {
-		g_zombie_scan_active = true;
-		LOG_INF("P%u running 3s passive zombie check", slot->port + 1U);
-		k_work_reschedule(&g_zombie_scan_stop_work, K_SECONDS(3));
-	} else {
-		g_zombie_target = NULL;
-		schedule_rescan(200);
 	}
 }
 
@@ -735,6 +593,14 @@ static uint8_t hogp_notify_cb(struct bt_hogp *hogp,
 	struct ble_slot *slot = CONTAINER_OF(hogp, struct ble_slot, hogp);
 
 	if (err != 0 || data == NULL) {
+		/* A queued CCC write can still fail after bt_hogp_rep_subscribe returns. */
+		struct bt_conn_info info;
+		if (slot->conn != NULL && bt_hogp_rep_id(rep) == 0x01U &&
+		    bt_conn_get_info(slot->conn, &info) == 0 &&
+		    info.state == BT_CONN_STATE_CONNECTED) {
+			LOG_WRN("P%u gamepad subscription lost; reconnecting", slot->port + 1U);
+			bt_conn_disconnect(slot->conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		}
 		return BT_GATT_ITER_STOP;
 	}
 
@@ -753,11 +619,8 @@ static uint8_t hogp_notify_cb(struct bt_hogp *hogp,
 			slot->last_report_len = copy_len;
 
 			if (atomic_cas(&slot->input_seen, 0, 1)) {
-				k_work_cancel_delayable(&slot->setup_timeout_work);
-				if (g_zombie_target == slot) {
-					stop_zombie_scan();
-				}
-				clear_retry();
+				slot->host_check.watching = false;
+				clear_retry(bt_conn_get_dst(slot->conn));
 				LOG_INF("P%u first live HID input (size=%u pid=0x%04x)",
 					slot->port + 1U, size, slot->pid);
 			}
@@ -801,13 +664,18 @@ static uint8_t hogp_read_probe_cb(struct bt_hogp *hogp,
 	ARG_UNUSED(rep);
 	ARG_UNUSED(data);
 
-	if (err == BT_ATT_ERR_AUTHENTICATION ||
-	    err == BT_ATT_ERR_INSUFFICIENT_ENCRYPTION ||
-	    err == BT_ATT_ERR_ENCRYPTION_KEY_SIZE) {
-		LOG_WRN("P%u HID read rejected (ATT 0x%02x); re-pairing", slot->port + 1U, err);
-		unpair_and_disconnect_slot(slot, "Auth err, re-pair");
+	if (err) {
+		LOG_WRN("P%u HID read failed (ATT 0x%02x)", slot->port + 1U, err);
 	}
 	return BT_GATT_ITER_STOP;
+}
+
+static void start_host_check(struct ble_slot *slot)
+{
+	if (host_check_start(&slot->host_check, k_uptime_get_32(), slot->gamepad_rep != NULL,
+			     atomic_get(&slot->input_seen))) {
+		schedule_rescan(0);
+	}
 }
 
 static void finish_hids_subscribe(struct ble_slot *slot)
@@ -857,12 +725,12 @@ static void finish_hids_subscribe(struct ble_slot *slot)
 		(void)bt_hogp_rep_read(&slot->hogp, slot->gamepad_rep, hogp_read_probe_cb);
 		k_work_reschedule(&slot->bas_delay_work, K_MSEC(250));
 
-		/* Resume background scanning so additional players (up to 4) can join! */
-		if (active_slot_count() < BRIDGE_MAX_PORTS) {
-			schedule_rescan(300);
-		}
+		schedule_rescan(300);
+		start_host_check(slot);
 	} else {
-		unpair_and_disconnect_slot(slot, "No gamepad HID");
+		LOG_WRN("P%u no gamepad HID; disconnecting", slot->port + 1U);
+		bridge_state_set_event("No gamepad HID");
+		bt_conn_disconnect(slot->conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 	}
 }
 
@@ -1188,26 +1056,28 @@ static void conn_create_timeout_work_fn(struct k_work *work)
 	}
 }
 
+static int stop_scan(void)
+{
+	if (!g_scanning) {
+		return 0;
+	}
+	int err = bt_scan_stop();
+	if (err && err != -EALREADY) {
+		LOG_ERR("bt_scan_stop failed (%d)", err);
+		return err;
+	}
+	g_scanning = false;
+	return 0;
+}
+
 static void connect_to_peer(const bt_addr_le_t *addr, const char *name, int8_t rssi)
 {
 	char addr_str[BT_ADDR_LE_STR_LEN];
 	struct bt_conn *conn = NULL;
 	int err;
 
-	if (g_connecting_conn != NULL || active_slot_count() >= BRIDGE_MAX_PORTS ||
-	    peer_already_connected(addr)) {
+	if (stop_scan()) {
 		return;
-	}
-
-	g_pending_bonded_valid = false;
-	k_work_cancel_delayable(&g_bonded_conn_work);
-
-	if (g_zombie_scan_active) {
-		stop_zombie_scan();
-	}
-	if (g_scanning) {
-		(void)bt_scan_stop();
-		g_scanning = false;
 	}
 
 	bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
@@ -1216,8 +1086,19 @@ static void connect_to_peer(const bt_addr_le_t *addr, const char *name, int8_t r
 
 	static const struct bt_le_conn_param conn_param =
 		BT_LE_CONN_PARAM_INIT(6, 12, 0, 400);
+	/* SDC gives a non-continuous initiator priority over established links.
+	 * Leave room for three 1.5 ms events in each 7.5 ms interval.
+	 */
+	static const struct bt_conn_le_create_param multilink_create =
+		BT_CONN_LE_CREATE_PARAM_INIT(BT_CONN_LE_OPT_NONE,
+					     BT_GAP_US_TO_SCAN_INTERVAL(7500),
+					     BT_GAP_US_TO_SCAN_WINDOW(2500));
+	const struct bt_conn_le_create_param *create_param = BT_CONN_LE_CREATE_CONN;
+	if (IS_ENABLED(CONFIG_BRIDGE_MULTILINK_TIMING_TEST) && active_slot_count() > 0U) {
+		create_param = &multilink_create;
+	}
 
-	err = bt_conn_le_create(addr, BT_CONN_LE_CREATE_CONN, &conn_param, &conn);
+	err = bt_conn_le_create(addr, create_param, &conn_param, &conn);
 	if (err) {
 		LOG_ERR("bt_conn_le_create failed (%d)", err);
 		schedule_rescan(500);
@@ -1240,114 +1121,83 @@ static void connect_to_peer(const bt_addr_le_t *addr, const char *name, int8_t r
 	k_work_reschedule(&g_conn_create_timeout_work, K_SECONDS(5));
 }
 
-static void scan_filter_match(struct bt_scan_device_info *device_info,
-			      struct bt_scan_filter_match *filter_match,
-			      bool connectable)
+static void scan_peer(struct bt_scan_device_info *device_info, bool connectable, bool hids)
 {
-	ARG_UNUSED(filter_match);
+	const struct bt_le_scan_recv_info *info = device_info->recv_info;
+	const bt_addr_le_t *addr = info->addr;
 
-	if (!connectable || g_connecting_conn != NULL ||
-	    active_slot_count() >= BRIDGE_MAX_PORTS) {
+	if (!connectable || g_connecting_conn != NULL) {
 		return;
 	}
 
-	const bt_addr_le_t *addr = device_info->recv_info->addr;
-	if (peer_already_connected(addr)) {
+	struct ble_slot *slot = slot_by_addr(addr);
+	if (slot != NULL) {
+		if ((info->adv_type == BT_GAP_ADV_TYPE_ADV_IND ||
+		     info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND) &&
+		    !atomic_get(&slot->input_seen) &&
+		    host_check_adv(&slot->host_check, k_uptime_get_32())) {
+			LOG_WRN("P%u still advertising without input; keeping bond",
+				slot->port + 1U);
+			slot->host_check.watching = false;
+			slot->inactive_host = true;
+			int err = bt_conn_disconnect(slot->conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			if (err) {
+				LOG_ERR("P%u disconnect failed (%d)", slot->port + 1U, err);
+			}
+		}
 		return;
 	}
 
-	char addr_str[BT_ADDR_LE_STR_LEN];
-	bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
+	if (active_slot_count() >= BRIDGE_MAX_PORTS) {
+		return;
+	}
 
-	struct adv_parsed parsed;
-	memset(&parsed, 0, sizeof(parsed));
+	if (bt_le_bond_exists(BT_ID_DEFAULT, addr)) {
+		struct reconnect_retry *retry = retry_for_peer(addr, false);
+		if (retry == NULL || reconnect_allowed(retry, k_uptime_get_32(), hids)) {
+			LOG_INF("Bonded reconnect: adv=0x%02x HIDS=%d active=%u",
+				info->adv_type, hids, active_slot_count());
+			connect_to_peer(addr, "Xbox BLE", info->rssi);
+		}
+		return;
+	}
+
+	if (!hids || info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND) {
+		return;
+	}
+
+	struct adv_parsed parsed = {0};
 	if (device_info->adv_data != NULL) {
 		struct net_buf_simple copy = *device_info->adv_data;
 		bt_data_parse(&copy, parse_adv_cb, &parsed);
 	}
 
-	bool bonded = is_addr_bonded(addr);
 	bool looks_like_xbox =
 		str_contains_ci(parsed.name, "xbox") ||
 		str_contains_ci(parsed.name, "nano") ||
 		parsed.has_ms_mfg ||
 		(parsed.has_appearance && parsed.appearance == BLE_APPEARANCE_GAMEPAD);
 
-	if (bonded || looks_like_xbox || IS_ENABLED(CONFIG_BRIDGE_ACCEPT_ANY_HID_GAMEPAD)) {
-		if (bonded && device_info->recv_info->adv_type == BT_GAP_ADV_TYPE_SCAN_RSP) {
-			LOG_WRN("Bonded peer %s in Pairing Mode (SCAN_RSP HIDS); clearing stale bond",
-				addr_str);
-			bt_unpair(BT_ID_DEFAULT, addr);
-			get_bond_count();
-		}
-		if (bt_addr_le_eq(addr, &g_retry_peer)) {
-			clear_retry();
-		}
-		connect_to_peer(addr, parsed.name, device_info->recv_info->rssi);
+	if (looks_like_xbox || IS_ENABLED(CONFIG_BRIDGE_ACCEPT_ANY_HID_GAMEPAD)) {
+		connect_to_peer(addr, parsed.name, info->rssi);
 	}
 }
 
-static void bonded_conn_work_fn(struct k_work *work)
+static void scan_filter_match(struct bt_scan_device_info *device_info,
+			      struct bt_scan_filter_match *filter_match,
+			      bool connectable)
 {
-	ARG_UNUSED(work);
-	if (g_connecting_conn != NULL || !g_pending_bonded_valid ||
-	    active_slot_count() >= BRIDGE_MAX_PORTS) {
-		g_pending_bonded_valid = false;
-		return;
-	}
-
-	bt_addr_le_t addr = g_pending_bonded_addr;
-	int8_t rssi = g_pending_bonded_rssi;
-	g_pending_bonded_valid = false;
-
-	if (!is_addr_bonded(&addr) || peer_already_connected(&addr)) {
-		return;
-	}
-	connect_to_peer(&addr, "Xbox BLE", rssi);
+	ARG_UNUSED(filter_match);
+	scan_peer(device_info, connectable, true);
 }
 
 static void scan_filter_no_match(struct bt_scan_device_info *device_info,
 				 bool connectable)
 {
-	if (!connectable || g_connecting_conn != NULL ||
-	    active_slot_count() >= BRIDGE_MAX_PORTS) {
-		return;
-	}
-
-	const bt_addr_le_t *addr = device_info->recv_info->addr;
-	if (peer_already_connected(addr)) {
-		return;
-	}
-
-	if (bt_addr_le_eq(addr, &g_retry_peer) && g_retry_after_ms != 0) {
-		int64_t now = k_uptime_get();
-		if (now < g_retry_after_ms) {
-			g_retry_after_ms = now + RETRY_QUIET_MS;
-			return;
-		}
-		clear_retry();
-	}
-
-	if (is_addr_bonded(addr)) {
-		if (device_info->recv_info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND) {
-			connect_to_peer(addr, "Xbox BLE", device_info->recv_info->rssi);
-		} else if (!g_pending_bonded_valid) {
-			bt_addr_le_copy(&g_pending_bonded_addr, addr);
-			g_pending_bonded_rssi = device_info->recv_info->rssi;
-			g_pending_bonded_valid = true;
-			k_work_reschedule(&g_bonded_conn_work, K_MSEC(150));
-		}
-	}
+	scan_peer(device_info, connectable, false);
 }
 
-static void scan_connecting_error(struct bt_scan_device_info *device_info)
-{
-	ARG_UNUSED(device_info);
-	schedule_rescan(500);
-}
-
-BT_SCAN_CB_INIT(scan_cb, scan_filter_match, scan_filter_no_match,
-		scan_connecting_error, NULL);
+BT_SCAN_CB_INIT(scan_cb, scan_filter_match, scan_filter_no_match, NULL, NULL);
 
 /* ---------- BLE Connection & Security Callbacks ---------- */
 
@@ -1364,6 +1214,7 @@ static void connected_cb(struct bt_conn *conn, uint8_t conn_err)
 
 	if (conn_err) {
 		LOG_ERR("Connection failed to %s (0x%02x)", addr_str, conn_err);
+		bridge_state_set_event("Connect failed");
 		if (slot != NULL) {
 			uint8_t port = slot->port;
 			bt_conn_unref(slot->conn);
@@ -1380,10 +1231,13 @@ static void connected_cb(struct bt_conn *conn, uint8_t conn_err)
 	}
 
 	LOG_INF("P%u BLE connected: %s", slot->port + 1U, addr_str);
-	slot->sec_ok = false;
-	slot->discovery_started = false;
-	slot->input_checks = 0U;
-	atomic_clear(&slot->input_seen);
+#if defined(CONFIG_LOG)
+	struct bt_conn_info info;
+	if (bt_conn_get_info(conn, &info) == 0) {
+		LOG_INF("P%u interval=%u us latency=%u", slot->port + 1U,
+			info.le.interval_us, info.le.latency);
+	}
+#endif
 	bridge_state_port_set_ble(slot->port, BRIDGE_BLE_CONNECTING, "Securing BLE...");
 
 	k_work_reschedule(&slot->setup_timeout_work, K_SECONDS(8));
@@ -1415,17 +1269,12 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 	LOG_INF("P%u BLE disconnected from %s (reason 0x%02x, sec_ok=%d)",
 		port + 1U, addr_str, reason, slot->sec_ok);
 
-	if (g_zombie_target == slot) {
-		stop_zombie_scan();
-	}
-
 	k_work_cancel(&slot->hids_ready_work);
 	k_work_cancel(&slot->hids_subscribe_work);
 	k_work_cancel_delayable(&slot->dis_delay_work);
 	k_work_cancel_delayable(&slot->bas_delay_work);
 	k_work_cancel_delayable(&slot->rumble_work);
 	k_work_cancel_delayable(&slot->setup_timeout_work);
-	k_work_cancel_delayable(&slot->zombie_recover_work);
 
 	if (g_dm_owner == slot) {
 		if (g_dis_dm != NULL) {
@@ -1436,14 +1285,23 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 	}
 	slot->dm_stage = DM_STAGE_NONE;
 
-	if (!slot->sec_ok &&
-	    (reason == BT_HCI_ERR_AUTH_FAIL ||
-	     reason == BT_HCI_ERR_PIN_OR_KEY_MISSING ||
-	     reason == BT_HCI_ERR_TERM_DUE_TO_MIC_FAIL) &&
-	    is_addr_bonded(dst)) {
-		LOG_WRN("P%u auth failed (0x%02x); unpairing", port + 1U, reason);
-		bt_unpair(BT_ID_DEFAULT, dst);
-		get_bond_count();
+	if (bt_le_bond_exists(BT_ID_DEFAULT, dst)) {
+		if (!slot->sec_ok && (slot->key_missing || reason == BT_HCI_ERR_PIN_OR_KEY_MISSING)) {
+			LOG_WRN("P%u peer lost key; removing its stale bond", port + 1U);
+			int err = bt_unpair(BT_ID_DEFAULT, dst);
+			if (err) {
+				LOG_ERR("P%u bt_unpair failed (%d)", port + 1U, err);
+			}
+		} else if (slot->inactive_host) {
+			struct reconnect_retry *retry = retry_for_peer(dst, true);
+			if (retry != NULL) {
+				reconnect_failed(retry, k_uptime_get_32());
+				LOG_WRN("P%u %s", port + 1U, retry->failures == 1U ?
+					"retrying with bond" : "waiting for Pair or advertising gap");
+			}
+		} else if (slot->gamepad_rep != NULL) {
+			clear_retry(dst);
+		}
 	}
 
 	/* Clear USB port state and announce controller departure */
@@ -1488,31 +1346,13 @@ static void security_changed_cb(struct bt_conn *conn, bt_security_t level,
 		LOG_ERR("P%u security failed for %s: level=%u err=%d",
 			slot->port + 1U, addr_str, level, err);
 
-		bool bonded = is_addr_bonded(dst);
-		if (bonded) {
-			if (bt_addr_le_eq(dst, &g_sec_fail_peer)) {
-				g_sec_fail_streak++;
-			} else {
-				bt_addr_le_copy(&g_sec_fail_peer, dst);
-				g_sec_fail_streak = 1U;
-			}
-		}
-
-		if (err == BT_SECURITY_ERR_AUTH_FAIL ||
-		    err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING ||
-		    err == BT_SECURITY_ERR_KEY_REJECTED ||
-		    (bonded && g_sec_fail_streak >= 2U)) {
-			g_sec_fail_streak = 0U;
-			unpair_and_disconnect_slot(slot, "Stale bond, retry");
-		} else {
-			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-		}
+		slot->key_missing = (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING);
+		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		return;
 	}
 
 	LOG_INF("P%u security established: %s level=%u", slot->port + 1U, addr_str, level);
 	slot->sec_ok = true;
-	g_sec_fail_streak = 0U;
 	get_bond_count();
 
 	if (!slot->discovery_started) {
@@ -1533,17 +1373,8 @@ static bool le_param_req_cb(struct bt_conn *conn, struct bt_le_conn_param *param
 		slot->port + 1U, param->interval_min, param->interval_max,
 		param->latency, param->timeout);
 
-	if (param->latency == 0U) {
-		if (g_zombie_target == slot) {
-			stop_zombie_scan();
-		}
-		clear_retry();
-	} else if (param->latency >= 50U && !atomic_get(&slot->input_seen) &&
-		   slot->input_checks < INPUT_CHECK_WINDOWS &&
-		   g_zombie_target == NULL) {
-		g_zombie_target = slot;
-		k_work_reschedule(&g_zombie_scan_start_work, K_MSEC(100));
-	}
+	slot->host_check.high_latency = param->latency >= 50U;
+	start_host_check(slot);
 	return true;
 }
 
@@ -1589,7 +1420,7 @@ static void pairing_failed_cb(struct bt_conn *conn, enum bt_security_err reason)
 static void bond_deleted_cb(uint8_t id, const bt_addr_le_t *peer)
 {
 	ARG_UNUSED(id);
-	ARG_UNUSED(peer);
+	clear_retry(peer);
 	get_bond_count();
 }
 
@@ -1603,8 +1434,27 @@ static struct bt_conn_auth_info_cb auth_info_callbacks = {
 
 void ble_central_start_scan(void)
 {
-	if (g_connecting_conn != NULL || g_zombie_scan_active ||
-	    active_slot_count() >= BRIDGE_MAX_PORTS) {
+	if (g_connecting_conn != NULL) {
+		return;
+	}
+
+	/* At capacity only scan long enough to check a possible inactive host. */
+	if (active_slot_count() >= BRIDGE_MAX_PORTS) {
+		uint32_t now = k_uptime_get_32();
+		uint32_t remaining = 0;
+		for (size_t i = 0; i < ARRAY_SIZE(g_slots); i++) {
+			const struct host_check *check = &g_slots[i].host_check;
+			if (host_check_active(check, now)) {
+				remaining = MAX(remaining, HOST_CHECK_MS - (now - check->started_ms));
+			}
+		}
+		if (!remaining) {
+			(void)stop_scan();
+			return;
+		}
+		schedule_rescan(remaining);
+	}
+	if (g_scanning) {
 		return;
 	}
 
@@ -1613,8 +1463,7 @@ void ble_central_start_scan(void)
 		g_scanning = true;
 		LOG_INF("BLE scanning started (active=%u/4)", active_slot_count());
 		if (active_slot_count() == 0U) {
-			bool wait_bonded = get_bond_count() > 0 &&
-					   k_uptime_get() >= g_retry_after_ms;
+			bool wait_bonded = get_bond_count() > 0;
 			bridge_state_set_scanning(wait_bonded ? "Wait bonded/pair"
 							      : "Hold Pair on pad");
 		}
@@ -1622,6 +1471,7 @@ void ble_central_start_scan(void)
 		g_scanning = true;
 	} else {
 		LOG_ERR("bt_scan_start failed (%d)", err);
+		schedule_rescan(500);
 	}
 }
 
@@ -1675,14 +1525,9 @@ void ble_central_set_port_rumble(uint8_t port, uint8_t big_motor, uint8_t small_
 void ble_central_clear_bonds(void)
 {
 	LOG_INF("Clearing all BLE bonds");
-	clear_retry();
 	bridge_state_set_toast("BONDS CLEARED", 2000);
 	bridge_state_set_event("Clearing bonds");
-	stop_zombie_scan();
-	if (g_scanning) {
-		(void)bt_scan_stop();
-		g_scanning = false;
-	}
+	(void)stop_scan();
 	ble_central_disconnect_all();
 	bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
 	get_bond_count();
@@ -1696,10 +1541,6 @@ int ble_central_init(void)
 	k_work_init(&g_dm_pump_work, dm_pump_work_fn);
 	k_work_init_delayable(&g_rescan_work, rescan_work_fn);
 	k_work_init_delayable(&g_conn_create_timeout_work, conn_create_timeout_work_fn);
-	k_work_init_delayable(&g_bonded_conn_work, bonded_conn_work_fn);
-	k_work_init_delayable(&g_zombie_scan_start_work, zombie_scan_start_work_fn);
-	k_work_init_delayable(&g_zombie_scan_stop_work, zombie_scan_stop_work_fn);
-	k_work_init_delayable(&g_usb_1p_fallback_work, usb_1p_fallback_work_fn);
 
 	for (uint8_t i = 0; i < BRIDGE_MAX_PORTS; i++) {
 		struct ble_slot *s = &g_slots[i];
@@ -1714,7 +1555,6 @@ int ble_central_init(void)
 		k_work_init_delayable(&s->bas_delay_work, bas_delay_work_fn);
 		k_work_init_delayable(&s->rumble_work, rumble_work_fn);
 		k_work_init_delayable(&s->setup_timeout_work, setup_timeout_work_fn);
-		k_work_init_delayable(&s->zombie_recover_work, zombie_recover_work_fn);
 	}
 
 	err = bt_conn_auth_cb_register(&auth_callbacks);
@@ -1733,7 +1573,11 @@ int ble_central_init(void)
 	}
 
 	if (IS_ENABLED(CONFIG_SETTINGS)) {
-		settings_load();
+		err = settings_load();
+		if (err) {
+			LOG_ERR("Failed to load BLE settings (%d)", err);
+			return err;
+		}
 	}
 
 	get_bond_count();

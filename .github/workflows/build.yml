@@ -24,10 +24,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run host unit tests (nano_hid parser)
+      - name: Run host unit tests (HID parser and BLE reconnect)
         run: |
           cc -Wall -Wextra -Werror -Isrc src/nano_hid.c tests/test_nano_hid.c -o /tmp/test_nano_hid
           /tmp/test_nano_hid
+          cc -Wall -Wextra -Werror -Isrc tests/test_reconnect.c -o /tmp/test_reconnect
+          /tmp/test_reconnect
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

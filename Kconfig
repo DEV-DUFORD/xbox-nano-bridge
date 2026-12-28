@@ -32,4 +32,14 @@ config BRIDGE_ACCEPT_ANY_HID_GAMEPAD
 	  controllers (VID 0x045E, PID 0x0B4F or device name containing "Xbox").
 	  Enable to experiment with other BLE HID controllers.
 
+config BRIDGE_MULTILINK_TIMING_TEST
+	bool "Test shorter radio events and prioritized multi-controller initiation"
+	help
+	  Reserve 1.5 ms per central link and use a 2.5 ms initiation window
+	  every 7.5 ms when other controllers are connected. Experimental;
+	  this has not eliminated Xbox Series connection timeouts.
+
+config BT_CTLR_SDC_MAX_CONN_EVENT_LEN_DEFAULT
+	default 1500 if BRIDGE_MULTILINK_TIMING_TEST
+
 source "Kconfig.zephyr"

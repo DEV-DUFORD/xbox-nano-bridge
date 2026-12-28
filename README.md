@@ -73,8 +73,9 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 
 ### Pairing Multiple or Reset Controllers
 - Stores up to **8 bonded controllers** (`CONFIG_BT_MAX_PAIRED=8`) and overwrites the oldest slot automatically. Whenever fewer than 4 controllers are connected, the bridge accepts bonded controllers or any new Xbox BLE controller in pairing mode.
-- **Switching hosts:** Try powering on the controller normally first. If it keeps advertising for a connection while connected without input, the bridge disconnects and retries once without deleting the bond. If that fails, it waits for **Pair** or a 15-second gap in that controller's advertisements instead of repeatedly reconnecting. A healthy idle controller isn't disconnected just because it's quiet.
-- **If the controller is still blinking or was reset:** Hold **Pair** until the logo flashes rapidly. Pairing Mode (`BT_UUID_HIDS`) overrides the retry pause and lets the bridge replace the old bond. No need to unplug the bridge or clear other controllers.
+- **Reconnecting:** Power on the controller normally. The bridge tries its saved key immediately, even if the controller advertises the HID service. A timeout or a failed HID read doesn't erase the bond.
+- **Switching hosts:** If a controller requests high latency, keeps advertising for a connection and sends no input after HID setup, the bridge retries once without deleting its bond. If that happens again, it waits for **Pair** or a 15-second gap in that controller's advertisements. A quiet controller alone won't trigger a retry, and other players have independent retry limits.
+- **If the controller is still blinking or was reset:** Hold **Pair** until the logo flashes rapidly. A HID service advertisement can override the pause once per advertising burst. If the controller reports a missing key, the bridge forgets only that bond and scans for a new pairing.
 - **Manual bond clear:** Short **`022` (`D4`) → `GND`** for **3 seconds** (or run `bridge clear` in a `debug` build).
 
 ### Onboard Blue LED Patterns (No Screen Needed)
@@ -140,6 +141,8 @@ Connect to the USB CDC ACM serial port (`screen /dev/cu.usbmodem* 115200` on mac
 - `bridge test [1..4]` — send a 250 ms synthetic Xbox 360 **A** button press on the chosen port to verify USB XInput on the host.
 - `bridge bootloader` — reboot straight into the `NICENANO` UF2 bootloader without tapping `RST`.
 
+For multi-controller timing experiments, set `CONFIG_BRIDGE_MULTILINK_TIMING_TEST=y` in `conf/debug.conf` before building. This shortens the radio time reserved per link and gives connection attempts a higher scheduling priority. It is off by default: Xbox Series reconnects can still time out before encryption with other controllers active.
+
 ---
 
 ## Building From Source
@@ -156,6 +159,9 @@ Once `sdk/` and `toolchain/zephyr-sdk-1.0.1/` are initialized:
 
 # Run host unit tests for the Xbox Nano HID -> XInput parser
 cc -Wall -Wextra -Werror -Isrc src/nano_hid.c tests/test_nano_hid.c -o /tmp/test_nano_hid && /tmp/test_nano_hid
+
+# Run host unit tests for inactive-host detection and bonded retry limits
+cc -Wall -Wextra -Werror -Isrc tests/test_reconnect.c -o /tmp/test_reconnect && /tmp/test_reconnect
 ```
 
 ---
