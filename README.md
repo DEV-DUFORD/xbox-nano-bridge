@@ -51,7 +51,7 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 1. Plug the `nice!nano v2.0` into your computer via USB-C.
 2. Briefly short **`RST` → `GND` twice** (within ~0.5 s) with tweezers or a jumper wire.
 3. A USB drive named **`NICENANO`** will mount.
-4. Drag and drop your chosen `.uf2` file onto **`NICENANO`**. It will flash and reboot automatically as `Microsoft Corporation — Controller (045E:028E)`.
+4. Drag and drop your chosen `.uf2` file onto **`NICENANO`**. It will flash and reboot automatically. Release firmware appears as `Microsoft Corporation — Controller (045E:028E)` **only after a controller connects**.
 
 ### 2. Pair Your Controller(s)
 1. Plug the bridge into your target machine (or computer). While 0 controllers are connected, release builds keep USB detached (`USB:IDLE`) so no ghost controller is reported to the host.
@@ -74,6 +74,7 @@ Grab the pre-built `.uf2` firmware (and `.stl` enclosure files) from the [**Rele
 ### Pairing Multiple or Reset Controllers
 - Stores up to **8 bonded controllers** (`CONFIG_BT_MAX_PAIRED=8`) and overwrites the oldest slot automatically. Whenever fewer than 4 controllers are connected, the bridge accepts bonded controllers or any new Xbox BLE controller in pairing mode.
 - **Reconnecting:** Power on the controller normally. The bridge tries its saved key immediately, even if the controller advertises the HID service. A timeout or a failed HID read doesn't erase the bond.
+- **Known limitation:** A Series controller can still miss a reconnect, especially with other players active. If it keeps blinking, power it off and try again before re-pairing. See the [reconnection experiments and results](docs/ble-reconnection.md).
 - **Switching hosts:** If a controller requests high latency, keeps advertising for a connection and sends no input after HID setup, the bridge retries once without deleting its bond. If that happens again, it waits for **Pair** or a 15-second gap in that controller's advertisements. A quiet controller alone won't trigger a retry, and other players have independent retry limits.
 - **If the controller is still blinking or was reset:** Hold **Pair** until the logo flashes rapidly. A HID service advertisement can override the pause once per advertising burst. If the controller reports a missing key, the bridge forgets only that bond and scans for a new pairing.
 - **Manual bond clear:** Short **`022` (`D4`) → `GND`** for **3 seconds** (or run `bridge clear` in a `debug` build).
@@ -141,7 +142,18 @@ Connect to the USB CDC ACM serial port (`screen /dev/cu.usbmodem* 115200` on mac
 - `bridge test [1..4]` — send a 250 ms synthetic Xbox 360 **A** button press on the chosen port to verify USB XInput on the host.
 - `bridge bootloader` — reboot straight into the `NICENANO` UF2 bootloader without tapping `RST`.
 
-For multi-controller timing experiments, set `CONFIG_BRIDGE_MULTILINK_TIMING_TEST=y` in `conf/debug.conf` before building. This shortens the radio time reserved per link and gives connection attempts a higher scheduling priority. It is off by default: Xbox Series reconnects can still time out before encryption with other controllers active.
+### BLE controller profiles
+
+`./build.sh` uses Zephyr's software Link Layer with direct reconnects for all four variants. The SDK marks this Link Layer experimental. The bridge requests 7.5–15 ms intervals with zero peripheral latency; the 1.5 ms preferred radio spacing is **not** the gameplay interval.
+
+To compare Nordic's SoftDevice Controller (SDC) without replacing the default artifacts:
+
+```bash
+BRIDGE_CONTROLLER=sdc ./build.sh niceview_debug      # artifacts/sdc/ (direct)
+BRIDGE_CONTROLLER=sdc_fal ./build.sh niceview_debug  # artifacts/sdc_fal/ (experimental)
+```
+
+`sdc_fal` enables `CONFIG_BRIDGE_BONDED_AUTO_CONNECT`. The Filter Accept List arms the radio for disconnected saved controllers without reserving a player slot. Ordinary scanning handles new controllers and host-switch retries. Look for `Auto-connect armed` and `bonded auto-connect` in the debug log. The optional SDC-only `CONFIG_BRIDGE_MULTILINK_TIMING_TEST=y` in `conf/debug.conf` changes direct initiation to a 2.5 ms window every 7.5 ms when links are active.
 
 ---
 

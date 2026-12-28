@@ -32,8 +32,19 @@ config BRIDGE_ACCEPT_ANY_HID_GAMEPAD
 	  controllers (VID 0x045E, PID 0x0B4F or device name containing "Xbox").
 	  Enable to experiment with other BLE HID controllers.
 
+config BRIDGE_BONDED_AUTO_CONNECT
+	bool "Use the Bluetooth Filter Accept List for bonded reconnects"
+	depends on BT_CENTRAL && BT_OBSERVER && BT_LL_SOFTDEVICE
+	select BT_FILTER_ACCEPT_LIST
+	select BT_SCAN_AND_INITIATE_IN_PARALLEL
+	select BT_CTLR_CONN_RSSI
+	help
+	  Arm the radio for saved controllers while scanning for new Xbox
+	  controllers. Experimental; leave disabled for scan-only operation.
+
 config BRIDGE_MULTILINK_TIMING_TEST
 	bool "Test shorter radio events and prioritized multi-controller initiation"
+	depends on BT_LL_SOFTDEVICE
 	help
 	  Reserve 1.5 ms per central link and use a 2.5 ms initiation window
 	  every 7.5 ms when other controllers are connected. Experimental;

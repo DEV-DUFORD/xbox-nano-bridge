@@ -85,6 +85,18 @@ jobs:
         run: |
           ./build.sh release debug niceview niceview_debug
 
+      - name: Check default controller and build the opt-in Nordic experiment
+        run: |
+          for variant in release debug niceview niceview_debug; do
+            config="build/$variant/xbox-nano-bridge/zephyr/.config"
+            grep -qx 'CONFIG_BT_LL_SW_SPLIT=y' "$config"
+            grep -qx 'CONFIG_BT_CTLR_CENTRAL_SPACING=1500' "$config"
+          done
+          BRIDGE_CONTROLLER=sdc_fal ./build.sh niceview_debug
+          config="build/sdc_fal/niceview_debug/xbox-nano-bridge/zephyr/.config"
+          grep -qx 'CONFIG_BT_LL_SOFTDEVICE=y' "$config"
+          grep -qx 'CONFIG_BRIDGE_BONDED_AUTO_CONNECT=y' "$config"
+
       - name: Verify UF2 headers and nice!nano v2.0 flash bounds
         run: |
           python3 - << 'EOF'

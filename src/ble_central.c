@@ -99,6 +99,23 @@ static struct k_work g_dm_pump_work;
 /* Global scanner & connecting state */
 static struct bt_conn *g_connecting_conn;
 static bool g_scanning;
+static const struct bt_le_conn_param conn_param = BT_LE_CONN_PARAM_INIT(6, 12, 0, 400);
+#define MULTILINK_INTERVAL BT_GAP_US_TO_SCAN_INTERVAL(7500)
+#define MULTILINK_WINDOW   BT_GAP_US_TO_SCAN_WINDOW(2500)
+
+static const struct bt_le_scan_param scan_param = {
+	.type = BT_LE_SCAN_TYPE_ACTIVE,
+	.options = BT_LE_SCAN_OPT_NONE,
+	.interval = BT_GAP_MS_TO_SCAN_INTERVAL(30),
+	.window = BT_GAP_MS_TO_SCAN_WINDOW(25),
+};
+
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+BUILD_ASSERT(CONFIG_BT_CTLR_FAL_SIZE >= CONFIG_BT_MAX_PAIRED);
+static atomic_t g_auto_active;
+static atomic_t g_rearm_on_recycle;
+#endif
+
 static struct {
 	bt_addr_le_t addr;
 	struct reconnect_retry retry;
@@ -585,6 +602,36 @@ static void bas_delay_work_fn(struct k_work *work)
 
 /* ---------- HOGP Client ---------- */
 
+#if defined(CONFIG_BT_CTLR_CONN_RSSI)
+static void update_link_rssi(struct ble_slot *slot)
+{
+	uint16_t handle;
+	int err = bt_hci_get_conn_handle(slot->conn, &handle);
+	if (err) {
+		LOG_WRN("Cannot read connection handle (%d)", err);
+		return;
+	}
+	struct net_buf *buf = bt_hci_cmd_alloc(K_NO_WAIT);
+	if (!buf) {
+		LOG_WRN("No command buffer for RSSI");
+		return;
+	}
+	struct bt_hci_cp_read_rssi *cp = net_buf_add(buf, sizeof(*cp));
+	cp->handle = sys_cpu_to_le16(handle);
+	struct net_buf *rsp;
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_RSSI, buf, &rsp);
+	if (err) {
+		LOG_WRN("Read RSSI failed (%d)", err);
+		return;
+	}
+	const struct bt_hci_rp_read_rssi *rp = (const void *)rsp->data;
+	if (rp->rssi != BT_GAP_RSSI_INVALID) {
+		bridge_state_port_set_rssi(slot->port, rp->rssi);
+	}
+	net_buf_unref(rsp);
+}
+#endif
+
 static uint8_t hogp_notify_cb(struct bt_hogp *hogp,
 			      struct bt_hogp_rep_info *rep,
 			      uint8_t err,
@@ -718,6 +765,9 @@ static void finish_hids_subscribe(struct ble_slot *slot)
 		k_work_cancel_delayable(&slot->setup_timeout_work);
 		(void)bt_hogp_exit_suspend(&slot->hogp);
 
+#if defined(CONFIG_BT_CTLR_CONN_RSSI)
+		update_link_rssi(slot);
+#endif
 		bridge_state_port_set_ble(slot->port, BRIDGE_BLE_CONNECTED, "Streaming XInput");
 		usb_xinput_set_port_connected(slot->port, true);
 		evaluate_usb_mode();
@@ -1070,13 +1120,83 @@ static int stop_scan(void)
 	return 0;
 }
 
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+struct accept_list {
+	uint8_t count;
+	int err;
+};
+
+static void add_available_bond(const struct bt_bond_info *info, void *user_data)
+{
+	struct accept_list *list = user_data;
+
+	/* The scanner handles inactive-host retries, including the Pair override. */
+	if (list->err || slot_by_addr(&info->addr) || retry_for_peer(&info->addr, false)) {
+		return;
+	}
+	list->err = bt_le_filter_accept_list_add(&info->addr);
+	if (!list->err) {
+		list->count++;
+	}
+}
+
+static void arm_bonded_peers(void)
+{
+	if (atomic_get(&g_auto_active) || active_slot_count() >= BRIDGE_MAX_PORTS) {
+		return;
+	}
+
+	struct accept_list list = { .err = bt_le_filter_accept_list_clear() };
+	if (!list.err) {
+		bt_foreach_bond(BT_ID_DEFAULT, add_available_bond, &list);
+	}
+	if (list.err) {
+		LOG_ERR("Cannot build accept list (%d); using scan callbacks", list.err);
+		return;
+	}
+	if (!list.count) {
+		return;
+	}
+
+	/* Keep the initiator window distinct from the scanner (Nordic DRGN-30633). */
+	atomic_set(&g_auto_active, 1);
+	int err = bt_conn_le_create_auto(BT_CONN_LE_CREATE_CONN, &conn_param);
+	if (err) {
+		atomic_clear(&g_auto_active);
+		LOG_ERR("Auto-connect failed (%d); using scan callbacks", err);
+		return;
+	}
+	LOG_INF("Auto-connect armed for %u bonded peer(s)", list.count);
+}
+
+static int stop_auto_connect(void)
+{
+	if (!atomic_get(&g_auto_active)) {
+		return 0;
+	}
+	int err = bt_conn_create_auto_stop();
+	if (err) {
+		LOG_WRN("Cannot stop auto-connect (%d)", err);
+		return err;
+	}
+	atomic_clear(&g_auto_active);
+	return 0;
+}
+#endif
+
 static void connect_to_peer(const bt_addr_le_t *addr, const char *name, int8_t rssi)
 {
 	char addr_str[BT_ADDR_LE_STR_LEN];
 	struct bt_conn *conn = NULL;
 	int err;
 
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+	if (stop_auto_connect()) {
+		return;
+	}
+#endif
 	if (stop_scan()) {
+		schedule_rescan(500);
 		return;
 	}
 
@@ -1084,15 +1204,12 @@ static void connect_to_peer(const bt_addr_le_t *addr, const char *name, int8_t r
 	LOG_INF("Connecting to %s (%s) RSSI=%d",
 		(name && name[0]) ? name : "Xbox BLE", addr_str, rssi);
 
-	static const struct bt_le_conn_param conn_param =
-		BT_LE_CONN_PARAM_INIT(6, 12, 0, 400);
 	/* SDC gives a non-continuous initiator priority over established links.
 	 * Leave room for three 1.5 ms events in each 7.5 ms interval.
 	 */
 	static const struct bt_conn_le_create_param multilink_create =
-		BT_CONN_LE_CREATE_PARAM_INIT(BT_CONN_LE_OPT_NONE,
-					     BT_GAP_US_TO_SCAN_INTERVAL(7500),
-					     BT_GAP_US_TO_SCAN_WINDOW(2500));
+		BT_CONN_LE_CREATE_PARAM_INIT(BT_CONN_LE_OPT_NONE, MULTILINK_INTERVAL,
+					     MULTILINK_WINDOW);
 	const struct bt_conn_le_create_param *create_param = BT_CONN_LE_CREATE_CONN;
 	if (IS_ENABLED(CONFIG_BRIDGE_MULTILINK_TIMING_TEST) && active_slot_count() > 0U) {
 		create_param = &multilink_create;
@@ -1154,6 +1271,11 @@ static void scan_peer(struct bt_scan_device_info *device_info, bool connectable,
 
 	if (bt_le_bond_exists(BT_ID_DEFAULT, addr)) {
 		struct reconnect_retry *retry = retry_for_peer(addr, false);
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+		if (atomic_get(&g_auto_active) && retry == NULL) {
+			return;
+		}
+#endif
 		if (retry == NULL || reconnect_allowed(retry, k_uptime_get_32(), hids)) {
 			LOG_INF("Bonded reconnect: adv=0x%02x HIDS=%d active=%u",
 				info->adv_type, hids, active_slot_count());
@@ -1207,6 +1329,25 @@ static void connected_cb(struct bt_conn *conn, uint8_t conn_err)
 	char addr_str[BT_ADDR_LE_STR_LEN];
 	bt_addr_le_to_str(bt_conn_get_dst(conn), addr_str, sizeof(addr_str));
 
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+	/* Zephyr's automatic procedure ends on one connection and gives us
+	 * a borrowed reference, unlike bt_conn_le_create().
+	 */
+	if (slot == NULL && atomic_cas(&g_auto_active, 1, 0)) {
+		(void)stop_scan();
+		const bt_addr_le_t *dst = bt_conn_get_dst(conn);
+		if (!conn_err && bt_le_bond_exists(BT_ID_DEFAULT, dst) && !slot_by_addr(dst)) {
+			slot = alloc_slot(conn);
+			if (slot != NULL) {
+				bt_conn_ref(conn);
+				bridge_state_port_set_peer(slot->port, "Xbox BLE", addr_str,
+							   XBOX_VID, 0);
+				LOG_INF("P%u bonded auto-connect", slot->port + 1U);
+			}
+		}
+	}
+#endif
+
 	if (g_connecting_conn == conn) {
 		g_connecting_conn = NULL;
 		k_work_cancel_delayable(&g_conn_create_timeout_work);
@@ -1226,7 +1367,9 @@ static void connected_cb(struct bt_conn *conn, uint8_t conn_err)
 	}
 
 	if (slot == NULL) {
+		LOG_WRN("Unexpected connection; disconnecting");
 		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		schedule_rescan(500);
 		return;
 	}
 
@@ -1326,8 +1469,29 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 	bridge_state_port_clear(port);
 	evaluate_usb_mode();
 	k_work_submit(&g_dm_pump_work);
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+	/* The departing peer wasn't on the list when it was armed. */
+	(void)stop_auto_connect();
+	if (reason == BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
+		/* No packet was acknowledged. The peer may still be advertising,
+		 * but Zephyr owns the last reference until this callback returns.
+		 */
+		atomic_set(&g_rearm_on_recycle, 1);
+		return;
+	}
+#endif
 	schedule_rescan(400);
 }
+
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+static void recycled_cb(void)
+{
+	if (atomic_clear(&g_rearm_on_recycle)) {
+		LOG_INF("Rearming after failed link establishment");
+		schedule_rescan(0);
+	}
+}
+#endif
 
 static void security_changed_cb(struct bt_conn *conn, bt_security_t level,
 				enum bt_security_err err)
@@ -1381,6 +1545,9 @@ static bool le_param_req_cb(struct bt_conn *conn, struct bt_le_conn_param *param
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected = connected_cb,
 	.disconnected = disconnected_cb,
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+	.recycled = recycled_cb,
+#endif
 	.security_changed = security_changed_cb,
 	.le_param_req = le_param_req_cb,
 };
@@ -1454,6 +1621,9 @@ void ble_central_start_scan(void)
 		}
 		schedule_rescan(remaining);
 	}
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+	arm_bonded_peers();
+#endif
 	if (g_scanning) {
 		return;
 	}
@@ -1525,6 +1695,12 @@ void ble_central_set_port_rumble(uint8_t port, uint8_t big_motor, uint8_t small_
 void ble_central_clear_bonds(void)
 {
 	LOG_INF("Clearing all BLE bonds");
+#if defined(CONFIG_BRIDGE_BONDED_AUTO_CONNECT)
+	if (stop_auto_connect()) {
+		bridge_state_set_event("Clear failed");
+		return;
+	}
+#endif
 	bridge_state_set_toast("BONDS CLEARED", 2000);
 	bridge_state_set_event("Clearing bonds");
 	(void)stop_scan();
@@ -1581,13 +1757,6 @@ int ble_central_init(void)
 	}
 
 	get_bond_count();
-
-	static const struct bt_le_scan_param scan_param = {
-		.type = BT_LE_SCAN_TYPE_ACTIVE,
-		.options = BT_LE_SCAN_OPT_NONE,
-		.interval = 0x0030, /* 30 ms */
-		.window = 0x0028,   /* 25 ms (~83% duty cycle) */
-	};
 
 	struct bt_scan_init_param scan_init = {
 		.connect_if_match = false,

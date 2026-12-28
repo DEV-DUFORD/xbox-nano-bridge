@@ -11,6 +11,18 @@ export ZEPHYR_TOOLCHAIN_VARIANT="zephyr"
 
 ARTIFACTS_DIR="${ROOT_DIR}/artifacts"
 BUILD_ROOT="${ROOT_DIR}/build"
+CONTROLLER="${BRIDGE_CONTROLLER:-zephyr}"
+case "${CONTROLLER}" in
+    zephyr) ;;
+    sdc|sdc_fal)
+        BUILD_ROOT="${BUILD_ROOT}/${CONTROLLER}"
+        ARTIFACTS_DIR="${ARTIFACTS_DIR}/${CONTROLLER}"
+        ;;
+    *)
+        echo "Unknown BRIDGE_CONTROLLER: ${CONTROLLER} (use zephyr, sdc or sdc_fal)" >&2
+        exit 1
+        ;;
+esac
 mkdir -p "${ARTIFACTS_DIR}" "${BUILD_ROOT}"
 
 build_variant() {
@@ -19,15 +31,22 @@ build_variant() {
     local extra_dtc="$3"
     local bdir="${BUILD_ROOT}/${name}"
 
-    local cmake_args=(
-        "-DBOARD_ROOT=${ROOT_DIR}"
-        "-DDTC_OVERLAY_FILE=${extra_dtc}"
-    )
+    local cmake_args=("-DBOARD_ROOT=${ROOT_DIR}")
+    if [[ "${CONTROLLER}" == zephyr ]]; then
+        extra_dtc+=";${ROOT_DIR}/boards/nice_nano_zephyr_ll.overlay"
+        extra_conf="${extra_conf:+${extra_conf};}${ROOT_DIR}/conf/zephyr_ll.conf"
+    else
+        cmake_args+=("-DCONFIG_BT_CTLR_SDC_MAX_CONN_EVENT_LEN_DEFAULT=1500")
+        if [[ "${CONTROLLER}" == sdc_fal ]]; then
+            cmake_args+=("-DCONFIG_BRIDGE_BONDED_AUTO_CONNECT=y")
+        fi
+    fi
+    cmake_args+=("-DDTC_OVERLAY_FILE=${extra_dtc}")
     if [[ -n "${extra_conf}" ]]; then
         cmake_args+=("-DEXTRA_CONF_FILE=${extra_conf}")
     fi
 
-    echo "=== Building variant: ${name} ==="
+    echo "=== Building variant: ${name} (${CONTROLLER}) ==="
     west build -p auto -d "${bdir}" -b nice_nano@2.0.0 "${ROOT_DIR}" -- "${cmake_args[@]}"
 
     local uf2=""
